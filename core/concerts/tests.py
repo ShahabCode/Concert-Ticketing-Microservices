@@ -10,7 +10,6 @@ from concerts.models import Concert, ConcertSinger, Salon, Singer
 
 User = get_user_model()
 
-
 class ConcertApiTestCase(APITestCase):
     """Shared data and helpers for the concert API tests."""
 
@@ -25,21 +24,29 @@ class ConcertApiTestCase(APITestCase):
         cls.salon = Salon.objects.create(
             name="Azadi Hall", city="Tehran", address="1 Main St"
         )
+        cls.other_salon = Salon.objects.create(
+            name="Naghsh Hall", city="Isfahan", address="2 Side St"
+        )
         cls.singer_a = Singer.objects.create(name="Singer A", genre="Pop")
         cls.singer_b = Singer.objects.create(name="Singer B", genre="Rock")
+        cls.singer_c = Singer.objects.create(name="Singer C", genre="Pop")
 
-    def make_concert(self, title, days_from_now, singers=()):
+    def make_concert(self, title, days_from_now, singers=(), salon=None):
         starts_at = timezone.now() + timedelta(days=days_from_now)
         concert = Concert.objects.create(
             title=title,
             starts_at=starts_at,
             ends_at=starts_at + timedelta(hours=3),
-            salon=self.salon,
+            salon=salon or self.salon,
             organizer=self.organizer,
         )
         for singer in singers:
             ConcertSinger.objects.create(concert=concert, singer=singer)
         return concert
+
+    @staticmethod
+    def titles(response):
+        return [item["title"] for item in response.data["results"]]
 
 
 class ConcertListTests(ConcertApiTestCase):
@@ -143,3 +150,154 @@ class ConcertDetailTests(ConcertApiTestCase):
         # 1 concert query (with salon) + 1 singers prefetch
         with self.assertNumQueries(2):
             self.client.get(reverse("concert-detail", args=[concert.pk]))
+
+
+
+class ConcertSearchTests(ConcertApiTestCase):
+    def setUp(self):
+        self.url = reverse("concert-list")
+
+    def test_search_by_title(self):
+        self.make_concert("Rock Night", days_from_now=5)
+        self.make_concert("Pop Party", days_from_now=6)
+
+        response = self.client.get(self.url, {"search": "rock"})
+
+        self.assertEqual(self.titles(response), ["Rock Night"])
+
+    def test_search_by_singer_name(self):
+        zebra = Singer.objects.create(name="Zebra", genre="Jazz")
+        self.make_concert("Jazz Evening", days_from_now=5, singers=[zebra])
+        self.make_concert("Other", days_from_now=6, singers=[self.singer_a])
+
+        response = self.client.get(self.url, {"search": "zebra"})
+
+        self.assertEqual(self.titles(response), ["Jazz Evening"])
+
+    def test_search_by_salon_name(self):
+        self.make_concert("In Tehran", days_from_now=5)
+        self.make_concert("In Isfahan", days_from_now=6, salon=self.other_salon)
+
+        response = self.client.get(self.url, {"search": "naghsh"})
+
+        self.assertEqual(self.titles(response), ["In Isfahan"])
+
+    def test_search_without_match_returns_empty_list(self):
+        self.make_concert("Rock Night", days_from_now=5)
+
+        response = self.client.get(self.url, {"search": "nothing-matches"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 0)
+
+    def test_search_does_not_return_duplicates(self):
+        duo_one = Singer.objects.create(name="Duo One", genre="Pop")
+        duo_two = Singer.objects.create(name="Duo Two", genre="Pop")
+        self.make_concert("Evening Show", days_from_now=5, singers=[duo_one, duo_two])
+
+        response = self.client.get(self.url, {"search": "duo"})
+
+        self.assertEqual(response.data["count"], 1)
+
+
+class ConcertFilterTests(ConcertApiTestCase):
+    def setUp(self):
+        self.url = reverse("concert-list")
+
+    def test_filter_by_city_ignores_case(self):
+        self.make_concert("In Tehran", days_from_now=5)
+        self.make_concert("In Isfahan", days_from_now=6, salon=self.other_salon)
+
+        response = self.client.get(self.url, {"city": "isfahan"})
+
+        self.assertEqual(self.titles(response), ["In Isfahan"])
+
+    def test_filter_by_singer_id(self):
+        self.make_concert("With A", days_from_now=5, singers=[self.singer_a])
+        self.make_concert("With B", days_from_now=6, singers=[self.singer_b])
+
+        response = self.client.get(self.url, {"singer": self.singer_a.pk})
+
+        self.assertEqual(self.titles(response), ["With A"])
+
+    def test_filter_by_genre_ignores_case(self):
+        self.make_concert("Pop Show", days_from_now=5, singers=[self.singer_a])
+        self.make_concert("Rock Show", days_from_now=6, singers=[self.singer_b])
+
+        response = self.client.get(self.url, {"genre": "pop"})
+
+        self.assertEqual(self.titles(response), ["Pop Show"])
+
+    def test_genre_filter_does_not_return_duplicates(self):
+        self.make_concert(
+            "Double Pop", days_from_now=5, singers=[self.singer_a, self.singer_c]
+        )
+
+        response = self.client.get(self.url, {"genre": "Pop"})
+
+        self.assertEqual(response.data["count"], 1)
+
+    def test_filter_by_starts_after(self):
+        self.make_concert("Sooner", days_from_now=2)
+        self.make_concert("Later", days_from_now=10)
+        threshold = timezone.now() + timedelta(days=5)
+
+        response = self.client.get(self.url, {"starts_after": threshold.isoformat()})
+
+        self.assertEqual(self.titles(response), ["Later"])
+
+    def test_filter_by_starts_before(self):
+        self.make_concert("Sooner", days_from_now=2)
+        self.make_concert("Later", days_from_now=10)
+        threshold = timezone.now() + timedelta(days=5)
+
+        response = self.client.get(self.url, {"starts_before": threshold.isoformat()})
+
+        self.assertEqual(self.titles(response), ["Sooner"])
+
+    def test_filters_can_be_combined(self):
+        self.make_concert("Tehran Pop", days_from_now=5, singers=[self.singer_a])
+        self.make_concert("Tehran Rock", days_from_now=6, singers=[self.singer_b])
+        self.make_concert(
+            "Isfahan Pop",
+            days_from_now=7,
+            singers=[self.singer_a],
+            salon=self.other_salon,
+        )
+
+        response = self.client.get(self.url, {"city": "Tehran", "genre": "Pop"})
+
+        self.assertEqual(self.titles(response), ["Tehran Pop"])
+
+    def test_invalid_filter_value_returns_400(self):
+        response = self.client.get(self.url, {"singer": "abc"})
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class ConcertOrderingTests(ConcertApiTestCase):
+    def setUp(self):
+        self.url = reverse("concert-list")
+        self.make_concert("B Concert", days_from_now=2)
+        self.make_concert("A Concert", days_from_now=10)
+
+    def test_default_order_is_by_start_time(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(self.titles(response), ["B Concert", "A Concert"])
+
+    def test_order_by_start_time_descending(self):
+        response = self.client.get(self.url, {"ordering": "-starts_at"})
+
+        self.assertEqual(self.titles(response), ["A Concert", "B Concert"])
+
+    def test_order_by_title(self):
+        response = self.client.get(self.url, {"ordering": "title"})
+
+        self.assertEqual(self.titles(response), ["A Concert", "B Concert"])
+
+    def test_unsupported_ordering_field_is_ignored(self):
+        response = self.client.get(self.url, {"ordering": "organizer"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.titles(response), ["B Concert", "A Concert"])
