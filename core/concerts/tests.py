@@ -5,6 +5,7 @@ from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
+from unittest import mock
 
 from concerts.models import Concert, ConcertSinger, Salon, Singer
 
@@ -317,6 +318,7 @@ class ConcertCreateTests(ConcertApiTestCase):
             "starts_at": starts_at.isoformat(),
             "ends_at": (starts_at + timedelta(hours=3)).isoformat(),
             "salon": self.salon.pk,
+            "singer_ids": [self.singer_a.pk],
         }
 
     def test_organizer_can_create_concert(self):
@@ -435,3 +437,66 @@ class ConcertCreateTests(ConcertApiTestCase):
         response = self.client.get(self.url)
 
         self.assertEqual(self.titles(response), ["New Concert"])
+
+    def test_concert_is_created_with_its_singers(self):
+        self.client.force_authenticate(user=self.organizer)
+        payload = {**self.payload, "singer_ids": [self.singer_a.pk, self.singer_b.pk]}
+
+        response = self.client.post(self.url, payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        concert = Concert.objects.get(title="New Concert")
+        self.assertEqual(set(concert.singers.all()), {self.singer_a, self.singer_b})
+
+    def test_response_is_the_full_concert_representation(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        response = self.client.post(self.url, self.payload, format="json")
+
+        self.assertIn("id", response.data)
+        self.assertEqual(response.data["salon"]["name"], "Azadi Hall")
+        self.assertEqual(response.data["singers"][0]["name"], "Singer A")
+        self.assertNotIn("singer_ids", response.data)
+        self.assertNotIn("organizer", response.data)
+
+    def test_empty_singer_list_is_rejected(self):
+        self.client.force_authenticate(user=self.organizer)
+        payload = {**self.payload, "singer_ids": []}
+
+        response = self.client.post(self.url, payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("singer_ids", response.data)
+        self.assertFalse(Concert.objects.exists())
+
+    def test_unknown_singer_is_rejected(self):
+        self.client.force_authenticate(user=self.organizer)
+        payload = {**self.payload, "singer_ids": [9999]}
+
+        response = self.client.post(self.url, payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("singer_ids", response.data)
+        self.assertFalse(Concert.objects.exists())
+
+    def test_duplicate_singer_ids_are_stored_once(self):
+        self.client.force_authenticate(user=self.organizer)
+        payload = {**self.payload, "singer_ids": [self.singer_a.pk, self.singer_a.pk]}
+
+        response = self.client.post(self.url, payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(ConcertSinger.objects.count(), 1)
+
+    def test_concert_is_not_saved_if_linking_singers_fails(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        # Simulate a failure in the second write (the singer links).
+        with mock.patch(
+            "django.db.models.query.QuerySet.bulk_create",
+            side_effect=RuntimeError("boom"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.post(self.url, self.payload, format="json")
+
+        self.assertFalse(Concert.objects.exists())
