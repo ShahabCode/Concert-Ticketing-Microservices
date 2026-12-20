@@ -170,3 +170,57 @@ class RegisterThenLoginFlowTests(APITestCase):
 
         self.assertEqual(login.status_code, status.HTTP_200_OK)
         self.assertIn("access", login.data)
+
+
+    class MeTests(APITestCase):
+        def setUp(self):
+            self.url = reverse("me")
+            self.user = User.objects.create_user(
+                username="alice",
+                email="alice@example.com",
+                password=STRONG_PASSWORD,
+                first_name="Alice",
+            )
+
+        def _get_access_token(self, username="alice"):
+            response = self.client.post(
+                reverse("token_obtain_pair"),
+                {"username": username, "password": STRONG_PASSWORD},
+                format="json",
+            )
+            return response.data["access"]
+
+        def test_anonymous_user_is_rejected(self):
+            response = self.client.get(self.url)
+
+            self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        def test_invalid_token_is_rejected(self):
+            self.client.credentials(HTTP_AUTHORIZATION="Bearer not-a-token")
+
+            response = self.client.get(self.url)
+
+            self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        def test_authenticated_user_gets_own_profile(self):
+            token = self._get_access_token()
+            self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+            response = self.client.get(self.url)
+
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.assertEqual(response.data["username"], "alice")
+            self.assertEqual(response.data["first_name"], "Alice")
+            self.assertEqual(response.data["role"], User.Role.CUSTOMER)
+            self.assertNotIn("password", response.data)
+
+        def test_user_only_sees_own_data(self):
+            User.objects.create_user(
+                username="bob", email="bob@example.com", password=STRONG_PASSWORD
+            )
+            token = self._get_access_token("bob")
+            self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+            response = self.client.get(self.url)
+
+            self.assertEqual(response.data["username"], "bob")
