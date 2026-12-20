@@ -21,6 +21,11 @@ class ConcertApiTestCase(APITestCase):
             password="S3cure-Passw0rd!",
             role=User.Role.ORGANIZER,
         )
+        cls.customer = User.objects.create_user(
+            username="customer",
+            email="customer@example.com",
+            password="S3cure-Passw0rd!",
+        )
         cls.salon = Salon.objects.create(
             name="Azadi Hall", city="Tehran", address="1 Main St"
         )
@@ -301,3 +306,132 @@ class ConcertOrderingTests(ConcertApiTestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(self.titles(response), ["B Concert", "A Concert"])
+
+
+class ConcertCreateTests(ConcertApiTestCase):
+    def setUp(self):
+        self.url = reverse("concert-list")
+        starts_at = timezone.now() + timedelta(days=10)
+        self.payload = {
+            "title": "New Concert",
+            "starts_at": starts_at.isoformat(),
+            "ends_at": (starts_at + timedelta(hours=3)).isoformat(),
+            "salon": self.salon.pk,
+        }
+
+    def test_organizer_can_create_concert(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        response = self.client.post(self.url, self.payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        concert = Concert.objects.get(title="New Concert")
+        self.assertEqual(concert.salon, self.salon)
+
+    def test_organizer_comes_from_logged_in_user_not_from_input(self):
+        other = User.objects.create_user(
+            username="other",
+            email="other@example.com",
+            password="S3cure-Passw0rd!",
+            role=User.Role.ORGANIZER,
+        )
+        self.client.force_authenticate(user=self.organizer)
+        payload = {**self.payload, "organizer": other.pk}
+
+        response = self.client.post(self.url, payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        concert = Concert.objects.get(title="New Concert")
+        self.assertEqual(concert.organizer, self.organizer)
+
+    def test_anonymous_user_cannot_create_concert(self):
+        response = self.client.post(self.url, self.payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertFalse(Concert.objects.exists())
+
+    def test_customer_cannot_create_concert(self):
+        self.client.force_authenticate(user=self.customer)
+
+        response = self.client.post(self.url, self.payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(Concert.objects.exists())
+
+    def test_admin_role_cannot_create_concert_through_the_api(self):
+        admin_user = User.objects.create_user(
+            username="admin-role",
+            email="admin-role@example.com",
+            password="S3cure-Passw0rd!",
+            role=User.Role.ADMIN,
+        )
+        self.client.force_authenticate(user=admin_user)
+
+        response = self.client.post(self.url, self.payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_start_time_in_the_past_is_rejected(self):
+        self.client.force_authenticate(user=self.organizer)
+        starts_at = timezone.now() - timedelta(days=1)
+        payload = {
+            **self.payload,
+            "starts_at": starts_at.isoformat(),
+            "ends_at": (starts_at + timedelta(hours=3)).isoformat(),
+        }
+
+        response = self.client.post(self.url, payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("starts_at", response.data)
+        self.assertFalse(Concert.objects.exists())
+
+    def test_end_time_before_start_time_is_rejected(self):
+        self.client.force_authenticate(user=self.organizer)
+        starts_at = timezone.now() + timedelta(days=10)
+        payload = {
+            **self.payload,
+            "starts_at": starts_at.isoformat(),
+            "ends_at": (starts_at - timedelta(hours=1)).isoformat(),
+        }
+
+        response = self.client.post(self.url, payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("ends_at", response.data)
+
+    def test_end_time_equal_to_start_time_is_rejected(self):
+        self.client.force_authenticate(user=self.organizer)
+        payload = {**self.payload, "ends_at": self.payload["starts_at"]}
+
+        response = self.client.post(self.url, payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("ends_at", response.data)
+
+    def test_unknown_salon_is_rejected(self):
+        self.client.force_authenticate(user=self.organizer)
+        payload = {**self.payload, "salon": 9999}
+
+        response = self.client.post(self.url, payload, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("salon", response.data)
+
+    def test_missing_required_fields_are_rejected(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        response = self.client.post(self.url, {}, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        for field in ("title", "starts_at", "ends_at", "salon"):
+            self.assertIn(field, response.data)
+
+    def test_created_concert_is_visible_in_the_public_list(self):
+        self.client.force_authenticate(user=self.organizer)
+        self.client.post(self.url, self.payload, format="json")
+        self.client.force_authenticate(user=None)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(self.titles(response), ["New Concert"])
