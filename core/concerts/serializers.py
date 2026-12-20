@@ -1,3 +1,4 @@
+from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -26,6 +27,13 @@ class ConcertSerializer(serializers.ModelSerializer):
 
 
 class ConcertWriteSerializer(serializers.ModelSerializer):
+    singer_ids = serializers.PrimaryKeyRelatedField(
+        many=True,
+        queryset=Singer.objects.all(),
+        source="singers",
+        write_only=True,
+        allow_empty=False,
+    )
 
     class Meta:
         model = Concert
@@ -35,7 +43,11 @@ class ConcertWriteSerializer(serializers.ModelSerializer):
             "starts_at",
             "ends_at",
             "salon",
+            "singer_ids",
         ]
+
+    def to_representation(self, instance):
+        return ConcertSerializer(instance, context=self.context).data
 
     def validate_starts_at(self, value):
         if value <= timezone.now():
@@ -60,3 +72,7 @@ class ConcertWriteSerializer(serializers.ModelSerializer):
             })
 
         return attrs
+
+    def create(self, validated_data):
+        with transaction.atomic():
+            return super().create(validated_data)
