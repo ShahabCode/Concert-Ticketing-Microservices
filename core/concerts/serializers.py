@@ -56,6 +56,14 @@ class ConcertWriteSerializer(serializers.ModelSerializer):
             )
         return value
 
+    def validate_salon(self, value):
+        if self.instance and self.instance.salon != value:
+            raise serializers.ValidationError(
+                "Changing the salon of an existing concert is not allowed."
+            )
+
+        return value
+
     def validate(self, attrs):
         starts_at = attrs.get(
             "starts_at",
@@ -76,3 +84,7 @@ class ConcertWriteSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         with transaction.atomic():
             return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        with transaction.atomic():
+            return super().update(instance, validated_data)
