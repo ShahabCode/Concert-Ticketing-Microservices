@@ -500,3 +500,181 @@ class ConcertCreateTests(ConcertApiTestCase):
                 self.client.post(self.url, self.payload, format="json")
 
         self.assertFalse(Concert.objects.exists())
+
+
+class ConcertUpdateTests(ConcertApiTestCase):
+    def setUp(self):
+        self.concert = self.make_concert(
+            "Original Concert",
+            days_from_now=10,
+            singers=[self.singer_a],
+        )
+        self.url = reverse("concert-detail", args=[self.concert.pk])
+
+        self.payload = {
+            "title": "Updated Concert",
+            "starts_at": (
+                timezone.now() + timedelta(days=15)
+            ).isoformat(),
+            "ends_at": (
+                timezone.now() + timedelta(days=15, hours=3)
+            ).isoformat(),
+            "salon": self.salon.pk,
+            "singer_ids": [self.singer_a.pk, self.singer_b.pk],
+        }
+
+    def test_owner_organizer_can_update_concert(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        response = self.client.put(
+            self.url, self.payload, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.concert.refresh_from_db()
+        self.assertEqual(self.concert.title, "Updated Concert")
+
+    def test_non_owner_organizer_cannot_update_concert(self):
+        other_organizer = User.objects.create_user(
+            username="other",
+            email="other@example.com",
+            password="S3cure-Passw0rd!",
+            role=User.Role.ORGANIZER,
+        )
+        self.client.force_authenticate(user=other_organizer)
+
+        response = self.client.put(
+            self.url, self.payload, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_customer_cannot_update_concert(self):
+        self.client.force_authenticate(user=self.customer)
+
+        response = self.client.put(
+            self.url, self.payload, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_anonymous_user_cannot_update_concert(self):
+        response = self.client.put(
+            self.url, self.payload, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_owner_can_partially_update_concert(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        response = self.client.patch(
+            self.url,
+            {"title": "Patched Concert"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.concert.refresh_from_db()
+        self.assertEqual(self.concert.title, "Patched Concert")
+
+    def test_update_response_contains_nested_data(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        response = self.client.put(
+            self.url, self.payload, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["salon"]["name"], "Azadi Hall")
+
+        singer_names = {
+            singer["name"] for singer in response.data["singers"]
+        }
+        self.assertEqual(singer_names, {"Singer A", "Singer B"})
+
+        self.assertNotIn("singer_ids", response.data)
+        self.assertNotIn("organizer", response.data)
+
+    def test_update_can_change_singers(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        response = self.client.patch(
+            self.url,
+            {"singer_ids": [self.singer_b.pk, self.singer_c.pk]},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.concert.refresh_from_db()
+        self.assertEqual(
+            set(self.concert.singers.all()),
+            {self.singer_b, self.singer_c},
+        )
+
+    def test_changing_salon_is_rejected(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        response = self.client.patch(
+            self.url,
+            {"salon": self.other_salon.pk},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("salon", response.data)
+
+        self.concert.refresh_from_db()
+        self.assertEqual(self.concert.salon, self.salon)
+
+    def test_empty_singer_list_is_rejected(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        response = self.client.patch(
+            self.url,
+            {"singer_ids": []},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("singer_ids", response.data)
+
+    def test_unknown_singer_is_rejected(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        response = self.client.patch(
+            self.url,
+            {"singer_ids": [9999]},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("singer_ids", response.data)
+
+    def test_update_is_rolled_back_if_linking_singers_fails(self):
+        self.client.force_authenticate(user=self.organizer)
+
+        payload = {
+            "title": "Changed Title",
+            "singer_ids": [self.singer_b.pk],
+        }
+
+        with mock.patch(
+            "django.db.models.query.QuerySet.bulk_create",
+            side_effect=RuntimeError("boom"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.patch(
+                    self.url, payload, format="json"
+                )
+
+        self.concert.refresh_from_db()
+
+        self.assertEqual(self.concert.title, "Original Concert")
+        self.assertEqual(
+            set(self.concert.singers.all()),
+            {self.singer_a},
+        )
