@@ -21,4 +21,5 @@ urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/auth/", include("accounts.urls")),
     path("api/concerts/", include("concerts.urls")),
+    path("api/", include("reservations.urls")),
 ]
