@@ -55,7 +55,7 @@ class GenerateConcertSeatsTests(APITestCase):
 
     def setUp(self):
         self.url = reverse(
-            "generate-concert-seats",
+            "concert-seats",
             args=[self.concert.pk],
         )
 
@@ -183,7 +183,7 @@ class GenerateConcertSeatsTests(APITestCase):
         self.authenticate(self.organizer)
 
         url = reverse(
-            "generate-concert-seats",
+            "concert-seats",
             args=[999999],
         )
 
@@ -327,7 +327,7 @@ class GenerateConcertSeatsTests(APITestCase):
         )
 
         url = reverse(
-            "generate-concert-seats",
+            "concert-seats",
             args=[empty_concert.pk],
         )
 
@@ -365,3 +365,63 @@ class GenerateConcertSeatsTests(APITestCase):
                     status=ConcertSeat.Status.HELD,
                     reservation=None,
                 )
+
+
+class ConcertSeatMapTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        organizer = User.objects.create_user(
+            username="organizer",
+            email="organizer@example.com",
+            password="SecurePass123!",
+            role=User.Role.ORGANIZER,
+        )
+        salon = Salon.objects.create(
+            name="Azadi Hall", city="Tehran", address="1 Main St"
+        )
+        starts_at = timezone.now() + timedelta(days=30)
+        cls.concert = Concert.objects.create(
+            title="Rock Night",
+            starts_at=starts_at,
+            ends_at=starts_at + timedelta(hours=3),
+            salon=salon,
+            organizer=organizer,
+        )
+
+        for section, row, number in [("vip", "A", 2), ("floor", "B", 1), ("vip", "A", 1)]:
+            seat = Seat.objects.create(
+                salon=salon, section=section, row=row, number=number
+            )
+            ConcertSeat.objects.create(
+                concert=cls.concert, seat=seat, price=Decimal("500000")
+            )
+
+    def setUp(self):
+        self.url = reverse("concert-seats", args=[self.concert.pk])
+
+    def test_seat_map_is_public_and_ordered(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [(s["section"], s["row"], s["number"]) for s in response.data],
+            [("floor", "B", 1), ("vip", "A", 1), ("vip", "A", 2)],
+        )
+
+    def test_seat_map_exposes_only_public_fields(self):
+        response = self.client.get(self.url)
+
+        self.assertEqual(
+            set(response.data[0]),
+            {"id", "section", "row", "number", "price", "status"},
+        )
+
+    def test_unknown_concert_returns_404(self):
+        response = self.client.get(reverse("concert-seats", args=[999999]))
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_seat_map_uses_fixed_number_of_queries(self):
+        # 1 concert query + 1 seats query (with seat joined)
+        with self.assertNumQueries(2):
+            self.client.get(self.url)
