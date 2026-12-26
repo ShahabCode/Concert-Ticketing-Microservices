@@ -1,0 +1,33 @@
+services:
+  core-db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: ${CORE_DB_NAME}
+      POSTGRES_USER: ${CORE_DB_USER}
+      POSTGRES_PASSWORD: ${CORE_DB_PASSWORD}
+    volumes:
+      - core_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  core:
+    build: ./core
+    command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
+    env_file: .env
+    environment:
+      # Inside the Compose network the database is reached by its service name.
+      CORE_DB_HOST: core-db
+      CORE_DB_PORT: "5432"
+    ports:
+      - "8001:8000"
+    volumes:
+      - ./core:/app
+    depends_on:
+      core-db:
+        condition: service_healthy
+
+volumes:
+  core_db_data:
