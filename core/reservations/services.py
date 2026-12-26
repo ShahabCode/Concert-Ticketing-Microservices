@@ -45,6 +45,40 @@ def generate_concert_seats(concert, prices):
 
 
 @transaction.atomic
+def release_expired_reservations(concert):
+    expired_reservations = list(
+        Reservation.objects
+        .select_for_update()
+        .filter(
+            concert=concert,
+            status=Reservation.Status.PENDING,
+            expires_at__lte=timezone.now(),
+        )
+        .order_by("id")
+    )
+
+    reservation_ids = [reservation.id for reservation in expired_reservations]
+
+    if not reservation_ids:
+        return
+
+    ConcertSeat.objects.filter(
+        concert=concert,
+        reservation_id__in=reservation_ids,
+        status=ConcertSeat.Status.HELD,
+    ).update(
+        status=ConcertSeat.Status.AVAILABLE,
+        reservation=None,
+    )
+
+    Reservation.objects.filter(
+        id__in=reservation_ids,
+    ).update(
+        status=Reservation.Status.EXPIRED,
+    )
+
+
+@transaction.atomic
 def reserve_seats(user, concert, seat_ids):
     if concert.starts_at <= timezone.now():
         raise ValidationError(
@@ -52,6 +86,8 @@ def reserve_seats(user, concert, seat_ids):
         )
 
     requested_ids = set(seat_ids)
+
+    release_expired_reservations(concert)
 
     available_seats = list(
         ConcertSeat.objects
