@@ -1,8 +1,11 @@
+from datetime import timedelta
+
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.utils import timezone
 
 from concerts.models import Concert, Seat
-from reservations.models import ConcertSeat
+from reservations.models import ConcertSeat, Reservation
 
 
 @transaction.atomic
@@ -39,3 +42,48 @@ def generate_concert_seats(concert, prices):
     ]
 
     return ConcertSeat.objects.bulk_create(concert_seats)
+
+
+@transaction.atomic
+def reserve_seats(user, concert, seat_ids):
+    if concert.starts_at <= timezone.now():
+        raise ValidationError(
+            "Cannot reserve seats for a concert that has already started."
+        )
+
+    requested_ids = set(seat_ids)
+
+    available_seats = list(
+        ConcertSeat.objects
+        .select_for_update()
+        .filter(
+            concert=concert,
+            id__in=requested_ids,
+            status=ConcertSeat.Status.AVAILABLE,
+        )
+        .order_by("id")
+    )
+
+    available_ids = {seat.id for seat in available_seats}
+
+    unavailable_ids = sorted(requested_ids - available_ids)
+
+    if not available_seats:
+        raise ValidationError("None of the requested seats are available.")
+
+    reservation = Reservation.objects.create(
+        user=user,
+        concert=concert,
+        status=Reservation.Status.PENDING,
+        expires_at=timezone.now() + timedelta(minutes=10),
+    )
+
+    ConcertSeat.objects.filter(
+        id__in=available_ids,
+        concert=concert,
+    ).update(
+        status=ConcertSeat.Status.HELD,
+        reservation=reservation,
+    )
+
+    return reservation, unavailable_ids
