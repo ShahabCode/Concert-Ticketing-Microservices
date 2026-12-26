@@ -1,10 +1,11 @@
 from datetime import timedelta
 from decimal import Decimal
+from threading import Barrier, Thread
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.db import IntegrityError, connection, transaction
+from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
@@ -644,3 +645,60 @@ class ReservationApiTests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class ReservationConcurrencyTests(TransactionTestCase):
+    """Real parallel transactions; needs PostgreSQL row locks."""
+
+    USERS = 5
+
+    def setUp(self):
+        self.users = [
+            User.objects.create_user(
+                username=f"user{i}",
+                email=f"user{i}@example.com",
+                password="SecurePass123!",
+            )
+            for i in range(self.USERS)
+        ]
+        salon = Salon.objects.create(
+            name="Azadi Hall", city="Tehran", address="1 Main St"
+        )
+        starts_at = timezone.now() + timedelta(days=30)
+        self.concert = Concert.objects.create(
+            title="Rock Night",
+            starts_at=starts_at,
+            ends_at=starts_at + timedelta(hours=3),
+            salon=salon,
+            organizer=self.users[0],
+        )
+        self.seat = ConcertSeat.objects.create(
+            concert=self.concert,
+            seat=Seat.objects.create(salon=salon, section="vip", row="A", number=1),
+            price=Decimal("500000"),
+        )
+
+    def test_only_one_user_gets_the_same_seat(self):
+        barrier = Barrier(self.USERS)
+        results = []
+
+        def try_to_reserve(user):
+            try:
+                barrier.wait(timeout=10)  # all threads start together
+                reserve_seats(user, self.concert, [self.seat.pk])
+                results.append("reserved")
+            except ValidationError:
+                results.append("rejected")
+            finally:
+                connection.close()  # each thread has its own DB connection
+
+        threads = [Thread(target=try_to_reserve, args=(u,)) for u in self.users]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        self.assertEqual(
+            sorted(results), ["rejected"] * (self.USERS - 1) + ["reserved"]
+        )
+        self.assertEqual(Reservation.objects.count(), 1)
