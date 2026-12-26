@@ -2,14 +2,17 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
+from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
 from concerts.models import Concert, Salon, Seat
-from reservations.models import ConcertSeat
+from reservations.models import ConcertSeat, Reservation
+from reservations.services import reserve_seats
 
 User = get_user_model()
 
@@ -425,3 +428,121 @@ class ConcertSeatMapTests(APITestCase):
         # 1 concert query + 1 seats query (with seat joined)
         with self.assertNumQueries(2):
             self.client.get(self.url)
+
+
+class ReserveSeatsTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = User.objects.create_user(
+            username="customer",
+            email="customer@example.com",
+            password="SecurePass123!",
+        )
+        cls.other_user = User.objects.create_user(
+            username="other",
+            email="other@example.com",
+            password="SecurePass123!",
+        )
+        cls.salon = Salon.objects.create(
+            name="Azadi Hall", city="Tehran", address="1 Main St"
+        )
+        cls.concert = cls.make_concert("Rock Night", days_from_now=30)
+        cls.seat_1 = cls.make_concert_seat(cls.concert, number=1)
+        cls.seat_2 = cls.make_concert_seat(cls.concert, number=2)
+
+    @classmethod
+    def make_concert(cls, title, days_from_now):
+        starts_at = timezone.now() + timedelta(days=days_from_now)
+        return Concert.objects.create(
+            title=title,
+            starts_at=starts_at,
+            ends_at=starts_at + timedelta(hours=3),
+            salon=cls.salon,
+            organizer=cls.user,
+        )
+
+    @classmethod
+    def make_concert_seat(cls, concert, number):
+        seat, _ = Seat.objects.get_or_create(
+            salon=cls.salon, section="vip", row="A", number=number
+        )
+        return ConcertSeat.objects.create(
+            concert=concert, seat=seat, price=Decimal("500000")
+        )
+
+    def expire(self, reservation):
+        reservation.expires_at = timezone.now() - timedelta(minutes=1)
+        reservation.save(update_fields=["expires_at"])
+
+    def test_reserves_available_seats(self):
+        reservation, unavailable = reserve_seats(
+            self.user, self.concert, [self.seat_1.pk, self.seat_2.pk]
+        )
+
+        self.assertEqual(unavailable, [])
+        self.assertEqual(reservation.status, Reservation.Status.PENDING)
+        self.assertEqual(
+            reservation.concert_seats.filter(status=ConcertSeat.Status.HELD).count(), 2
+        )
+
+    def test_reservation_expires_in_about_ten_minutes(self):
+        before = timezone.now()
+
+        reservation, _ = reserve_seats(self.user, self.concert, [self.seat_1.pk])
+
+        self.assertGreaterEqual(reservation.expires_at, before + timedelta(minutes=10))
+        self.assertLessEqual(
+            reservation.expires_at, timezone.now() + timedelta(minutes=10)
+        )
+
+    def test_reports_unavailable_seats(self):
+        reserve_seats(self.user, self.concert, [self.seat_1.pk])
+
+        reservation, unavailable = reserve_seats(
+            self.other_user, self.concert, [self.seat_1.pk, self.seat_2.pk]
+        )
+
+        self.assertEqual(unavailable, [self.seat_1.pk])
+        self.assertEqual(list(reservation.concert_seats.all()), [self.seat_2])
+
+    def test_fails_when_no_seat_is_available(self):
+        reserve_seats(self.user, self.concert, [self.seat_1.pk])
+
+        with self.assertRaises(ValidationError):
+            reserve_seats(self.other_user, self.concert, [self.seat_1.pk])
+
+        self.assertEqual(Reservation.objects.count(), 1)
+
+    def test_seat_of_another_concert_is_not_reserved(self):
+        other_concert = self.make_concert("Pop Night", days_from_now=40)
+        other_seat = self.make_concert_seat(other_concert, number=1)
+
+        _, unavailable = reserve_seats(
+            self.user, self.concert, [self.seat_1.pk, other_seat.pk]
+        )
+
+        self.assertEqual(unavailable, [other_seat.pk])
+        other_seat.refresh_from_db()
+        self.assertEqual(other_seat.status, ConcertSeat.Status.AVAILABLE)
+
+    def test_expired_seat_can_be_reserved_again(self):
+        old, _ = reserve_seats(self.user, self.concert, [self.seat_1.pk])
+        self.expire(old)
+
+        new, unavailable = reserve_seats(
+            self.other_user, self.concert, [self.seat_1.pk]
+        )
+
+        self.assertEqual(unavailable, [])
+        old.refresh_from_db()
+        self.assertEqual(old.status, Reservation.Status.EXPIRED)
+        self.seat_1.refresh_from_db()
+        self.assertEqual(self.seat_1.reservation, new)
+
+    def test_started_concert_cannot_be_reserved(self):
+        self.concert.starts_at = timezone.now() - timedelta(minutes=1)
+
+        with self.assertRaises(ValidationError):
+            reserve_seats(self.user, self.concert, [self.seat_1.pk])
+
+        self.assertFalse(Reservation.objects.exists())
