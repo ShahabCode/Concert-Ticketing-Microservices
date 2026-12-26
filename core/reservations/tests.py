@@ -425,8 +425,40 @@ class ConcertSeatMapTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
+    def hold_first_seat(self, minutes):
+        reservation = Reservation.objects.create(
+            user=self.concert.organizer,
+            concert=self.concert,
+            expires_at=timezone.now() + timedelta(minutes=minutes),
+        )
+        seat = self.concert.concert_seats.get(
+            seat__section="floor", seat__row="B", seat__number=1
+        )
+        seat.status = ConcertSeat.Status.HELD
+        seat.reservation = reservation
+        seat.save()
+        return seat
+
+    def test_active_hold_is_shown_as_held(self):
+        self.hold_first_seat(minutes=5)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.data[0]["status"], "held")
+
+    def test_expired_hold_is_shown_as_available(self):
+        seat = self.hold_first_seat(minutes=-1)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.data[0]["status"], "available")
+        seat.refresh_from_db()
+        self.assertEqual(seat.status, ConcertSeat.Status.HELD)  # GET never writes
+
     def test_seat_map_uses_fixed_number_of_queries(self):
-        # 1 concert query + 1 seats query (with seat joined)
+        self.hold_first_seat(minutes=5)
+
+        # 1 concert query + 1 seats query (with seat and reservation joined)
         with self.assertNumQueries(2):
             self.client.get(self.url)
 
