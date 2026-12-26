@@ -1,7 +1,8 @@
 from decimal import Decimal
 
+from django.utils import timezone
 from rest_framework import serializers
-from reservations.models import ConcertSeat
+from reservations.models import ConcertSeat, Reservation
 
 
 class GenerateConcertSeatsSerializer(serializers.Serializer):
@@ -19,10 +20,23 @@ class ConcertSeatSerializer(serializers.ModelSerializer):
     section = serializers.CharField(source="seat.section", read_only=True)
     row = serializers.CharField(source="seat.row", read_only=True)
     number = serializers.IntegerField(source="seat.number", read_only=True)
+    status = serializers.SerializerMethodField()
 
     class Meta:
         model = ConcertSeat
         fields = ["id", "section", "row", "number", "price", "status"]
+
+    def get_status(self, obj):
+        reservation = obj.reservation
+
+        if (
+            obj.status == ConcertSeat.Status.HELD
+            and reservation.status == Reservation.Status.PENDING
+            and reservation.expires_at <= timezone.now()
+        ):
+            return ConcertSeat.Status.AVAILABLE
+
+        return obj.status
 
 
 class ReserveSeatsSerializer(serializers.Serializer):

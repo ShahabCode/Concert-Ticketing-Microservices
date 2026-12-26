@@ -29,7 +29,7 @@ class ConcertSeatsView(APIView):
         concert_seats = (
             ConcertSeat.objects
             .filter(concert=concert)
-            .select_related("seat")
+            .select_related("seat", "reservation")
             .order_by("seat__section", "seat__row", "seat__number")
         )
 
