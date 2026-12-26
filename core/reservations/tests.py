@@ -546,3 +546,101 @@ class ReserveSeatsTests(TestCase):
             reserve_seats(self.user, self.concert, [self.seat_1.pk])
 
         self.assertFalse(Reservation.objects.exists())
+
+
+class ReservationApiTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.customer = User.objects.create_user(
+            username="customer",
+            email="customer@example.com",
+            password="SecurePass123!",
+        )
+        cls.other_customer = User.objects.create_user(
+            username="other",
+            email="other@example.com",
+            password="SecurePass123!",
+        )
+        salon = Salon.objects.create(
+            name="Azadi Hall", city="Tehran", address="1 Main St"
+        )
+        starts_at = timezone.now() + timedelta(days=30)
+        cls.concert = Concert.objects.create(
+            title="Rock Night",
+            starts_at=starts_at,
+            ends_at=starts_at + timedelta(hours=3),
+            salon=salon,
+            organizer=cls.customer,
+        )
+        cls.seat_1, cls.seat_2 = [
+            ConcertSeat.objects.create(
+                concert=cls.concert,
+                seat=Seat.objects.create(
+                    salon=salon, section="vip", row="A", number=number
+                ),
+                price=Decimal("500000"),
+            )
+            for number in (1, 2)
+        ]
+
+    def setUp(self):
+        self.url = reverse("reservation-create", args=[self.concert.pk])
+
+    def reserve(self, user, seat_ids):
+        self.client.force_authenticate(user=user)
+        return self.client.post(self.url, {"seat_ids": seat_ids}, format="json")
+
+    def test_user_can_reserve_seats(self):
+        response = self.reserve(self.customer, [self.seat_1.pk, self.seat_2.pk])
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["unavailable_seat_ids"], [])
+        self.assertIn("expires_at", response.data)
+        reservation = Reservation.objects.get(pk=response.data["reservation_id"])
+        self.assertEqual(reservation.user, self.customer)
+        self.assertEqual(reservation.concert_seats.count(), 2)
+
+    def test_taken_seat_is_reported(self):
+        self.reserve(self.customer, [self.seat_1.pk])
+
+        response = self.reserve(
+            self.other_customer, [self.seat_1.pk, self.seat_2.pk]
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["unavailable_seat_ids"], [self.seat_1.pk])
+
+    def test_all_seats_taken_returns_400(self):
+        self.reserve(self.customer, [self.seat_1.pk])
+
+        response = self.reserve(self.other_customer, [self.seat_1.pk])
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_anonymous_user_cannot_reserve(self):
+        response = self.client.post(
+            self.url, {"seat_ids": [self.seat_1.pk]}, format="json"
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertFalse(Reservation.objects.exists())
+
+    def test_invalid_seat_ids_are_rejected(self):
+        for seat_ids in ([], [self.seat_1.pk, self.seat_1.pk], [0], "abc"):
+            with self.subTest(seat_ids=seat_ids):
+                response = self.reserve(self.customer, seat_ids)
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.assertFalse(Reservation.objects.exists())
+
+    def test_unknown_concert_returns_404(self):
+        self.client.force_authenticate(user=self.customer)
+
+        response = self.client.post(
+            reverse("reservation-create", args=[999999]),
+            {"seat_ids": [self.seat_1.pk]},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
