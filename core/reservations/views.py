@@ -1,7 +1,7 @@
 from django.core.exceptions import ValidationError
 from django.shortcuts import get_object_or_404
 from rest_framework import serializers, status
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -11,9 +11,9 @@ from concerts.permissions import IsConcertOwner
 from reservations.models import ConcertSeat
 from reservations.serializers import (
     ConcertSeatSerializer,
-    GenerateConcertSeatsSerializer,
+    GenerateConcertSeatsSerializer, ReserveSeatsSerializer,
 )
-from reservations.services import generate_concert_seats
+from reservations.services import generate_concert_seats, reserve_seats
 
 
 class ConcertSeatsView(APIView):
@@ -52,5 +52,33 @@ class ConcertSeatsView(APIView):
 
         return Response(
             {"created_count": len(concert_seats)},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ReservationCreateView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        concert = get_object_or_404(Concert, pk=pk)
+
+        serializer = ReserveSeatsSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            reservation, unavailable_ids = reserve_seats(
+                user=request.user,
+                concert=concert,
+                seat_ids=serializer.validated_data["seat_ids"],
+            )
+        except ValidationError as error:
+            raise serializers.ValidationError(error.messages)
+
+        return Response(
+            {
+                "reservation_id": reservation.id,
+                "expires_at": reservation.expires_at,
+                "unavailable_seat_ids": unavailable_ids,
+            },
             status=status.HTTP_201_CREATED,
         )
