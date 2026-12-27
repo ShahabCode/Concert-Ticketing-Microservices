@@ -51,3 +51,49 @@ jobs:
         run: python manage.py makemigrations --check --dry-run
 
       - run: python manage.py test
+
+  payment-tests:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: payment_db
+          POSTGRES_USER: payment_user
+          POSTGRES_PASSWORD: ci-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U payment_user -d payment_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      PAYMENT_SECRET_KEY: ci-only-dummy-secret-key-not-used-in-production
+      PAYMENT_DB_NAME: payment_db
+      PAYMENT_DB_USER: payment_user
+      PAYMENT_DB_PASSWORD: ci-password
+      PAYMENT_DB_HOST: localhost
+      PAYMENT_DB_PORT: "5432"
+
+    defaults:
+      run:
+        working-directory: payment
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: payment/requirements.txt
+
+      - run: pip install -r requirements.txt
+
+      - name: Check for missing migrations
+        run: python manage.py makemigrations --check --dry-run
+
+      - run: python manage.py test

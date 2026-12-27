@@ -29,5 +29,40 @@ services:
       core-db:
         condition: service_healthy
 
+  payment-db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: ${PAYMENT_DB_NAME}
+      POSTGRES_USER: ${PAYMENT_DB_USER}
+      POSTGRES_PASSWORD: ${PAYMENT_DB_PASSWORD}
+    volumes:
+      - payment_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  payment:
+    build: ./payment
+    command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
+    # Only Payment's own variables: it must not see Core's credentials.
+    environment:
+      PAYMENT_SECRET_KEY: ${PAYMENT_SECRET_KEY}
+      DJANGO_DEBUG: ${DJANGO_DEBUG}
+      PAYMENT_DB_NAME: ${PAYMENT_DB_NAME}
+      PAYMENT_DB_USER: ${PAYMENT_DB_USER}
+      PAYMENT_DB_PASSWORD: ${PAYMENT_DB_PASSWORD}
+      PAYMENT_DB_HOST: payment-db
+      PAYMENT_DB_PORT: "5432"
+    ports:
+      - "8002:8000"
+    volumes:
+      - ./payment:/app
+    depends_on:
+      payment-db:
+        condition: service_healthy
+
 volumes:
   core_db_data:
+  payment_db_data:
