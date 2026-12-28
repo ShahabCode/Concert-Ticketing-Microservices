@@ -1,5 +1,6 @@
 from django.db import transaction
 
+from payments.bank import charge
 from payments.models import PaymentRequest, Transaction
 
 
@@ -14,10 +15,38 @@ def start_payment(reservation_id, user_id, amount):
         status__in=[Transaction.Status.PENDING, Transaction.Status.SUCCEEDED]
     ).first()
     if payment_transaction:
-        return payment_request, payment_transaction
+        return payment_request, payment_transaction, False
 
     payment_transaction = Transaction.objects.create(payment_request=payment_request)
     payment_request.status = PaymentRequest.Status.PENDING
     payment_request.save(update_fields=["status"])
 
+    return payment_request, payment_transaction, True
+
+
+@transaction.atomic
+def save_result(payment_transaction, result):
+    payment_request = payment_transaction.payment_request
+
+    payment_transaction.status = result
+    payment_transaction.save(update_fields=["status"])
+
+    payment_request.status = result
+    payment_request.save(update_fields=["status"])
+
     return payment_request, payment_transaction
+
+
+def process_payment(reservation_id, user_id, amount):
+    payment_request, payment_transaction, created = start_payment(
+        reservation_id=reservation_id,
+        user_id=user_id,
+        amount=amount,
+    )
+
+    if not created:
+        return payment_request, payment_transaction
+
+    result = charge(payment_request.amount)
+
+    return save_result(payment_transaction, result)
