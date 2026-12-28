@@ -1,13 +1,18 @@
 import threading
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import grpc
 
 from django.db import IntegrityError, connection
 from django.test import SimpleTestCase, TestCase, TransactionTestCase
 
 from payments.bank import charge
+from payments.grpc_server import create_server
+from payments.grpc_servicer import PaymentServicer
 from payments.models import PaymentRequest, Transaction
 from payments.services import process_payment, start_payment
+from rpc import payment_pb2, payment_pb2_grpc
 
 
 class PaymentModelTests(TestCase):
@@ -177,3 +182,43 @@ class ProcessPaymentTests(TestCase):
             self.process("800.02")
 
         self.assertEqual(bank.call_count, 1)
+
+
+def payment_message(amount="800.00"):
+    return payment_pb2.StartPaymentRequest(
+        reservation_id=42, user_id=7, amount=amount
+    )
+
+
+class PaymentServicerTests(TestCase):
+    def call(self, amount="800.00"):
+        return PaymentServicer().StartPayment(payment_message(amount), Mock())
+
+    def test_response_describes_the_saved_payment(self):
+        response = self.call()
+        transaction = Transaction.objects.get()
+
+        self.assertEqual(response.payment_request_id, transaction.payment_request_id)
+        self.assertEqual(response.transaction_id, str(transaction.transaction_id))
+        self.assertEqual(response.status, "succeeded")
+        self.assertEqual(transaction.payment_request.amount, Decimal("800.00"))
+
+    def test_declined_payment(self):
+        self.assertEqual(self.call("800.01").status, "failed")
+
+    def test_repeated_call_returns_the_same_transaction(self):
+        self.assertEqual(self.call().transaction_id, self.call().transaction_id)
+
+
+class GrpcNetworkTests(TransactionTestCase):
+    def test_call_through_a_real_server(self):
+        server, port = create_server("127.0.0.1:0")
+        server.start()
+        try:
+            with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+                stub = payment_pb2_grpc.PaymentServiceStub(channel)
+                response = stub.StartPayment(payment_message(), timeout=5)
+        finally:
+            server.stop(grace=None).wait()
+
+        self.assertEqual(response.status, "succeeded")
