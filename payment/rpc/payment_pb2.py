@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x11rpc/payment.proto\"N\n\x13StartPaymentRequest\x12\x16\n\x0ereservation_id\x18\x01 \x01(\x03\x12\x0f\n\x07user_id\x18\x02 \x01(\x03\x12\x0e\n\x06\x61mount\x18\x03 \x01(\t\"Z\n\x14StartPaymentResponse\x12\x1a\n\x12payment_request_id\x18\x01 \x01(\x03\x12\x16\n\x0etransaction_id\x18\x02 \x01(\t\x12\x0e\n\x06status\x18\x03 \x01(\t2M\n\x0ePaymentService\x12;\n\x0cStartPayment\x12\x14.StartPaymentRequest\x1a\x15.StartPaymentResponseb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x11rpc/payment.proto\"N\n\x13StartPaymentRequest\x12\x16\n\x0ereservation_id\x18\x01 \x01(\x03\x12\x0f\n\x07user_id\x18\x02 \x01(\x03\x12\x0e\n\x06\x61mount\x18\x03 \x01(\t\"Z\n\x14StartPaymentResponse\x12\x1a\n\x12payment_request_id\x18\x01 \x01(\x03\x12\x16\n\x0etransaction_id\x18\x02 \x01(\t\x12\x0e\n\x06status\x18\x03 \x01(\t\"1\n\x17GetPaymentStatusRequest\x12\x16\n\x0ereservation_id\x18\x01 \x01(\x03\"^\n\x18GetPaymentStatusResponse\x12\x1a\n\x12payment_request_id\x18\x01 \x01(\x03\x12\x16\n\x0etransaction_id\x18\x02 \x01(\t\x12\x0e\n\x06status\x18\x03 \x01(\t2\x96\x01\n\x0ePaymentService\x12;\n\x0cStartPayment\x12\x14.StartPaymentRequest\x1a\x15.StartPaymentResponse\x12G\n\x10GetPaymentStatus\x12\x18.GetPaymentStatusRequest\x1a\x19.GetPaymentStatusResponseb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -35,6 +35,10 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_STARTPAYMENTREQUEST']._serialized_end=99
   _globals['_STARTPAYMENTRESPONSE']._serialized_start=101
   _globals['_STARTPAYMENTRESPONSE']._serialized_end=191
-  _globals['_PAYMENTSERVICE']._serialized_start=193
-  _globals['_PAYMENTSERVICE']._serialized_end=270
+  _globals['_GETPAYMENTSTATUSREQUEST']._serialized_start=193
+  _globals['_GETPAYMENTSTATUSREQUEST']._serialized_end=242
+  _globals['_GETPAYMENTSTATUSRESPONSE']._serialized_start=244
+  _globals['_GETPAYMENTSTATUSRESPONSE']._serialized_end=338
+  _globals['_PAYMENTSERVICE']._serialized_start=341
+  _globals['_PAYMENTSERVICE']._serialized_end=491
 # @@protoc_insertion_point(module_scope)

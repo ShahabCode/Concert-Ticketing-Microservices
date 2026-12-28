@@ -24,6 +24,8 @@ class Reservation(models.Model):
     expires_at = models.DateTimeField()
     created_at = models.DateTimeField(auto_now_add=True)
     payment_started_at = models.DateTimeField(null=True, blank=True)
+    # Set when money was taken but the seats could no longer be sold.
+    refund_required_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         indexes = [

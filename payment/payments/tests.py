@@ -210,6 +210,49 @@ class PaymentServicerTests(TestCase):
         self.assertEqual(self.call().transaction_id, self.call().transaction_id)
 
 
+class GetPaymentStatusTests(TestCase):
+    def status(self, reservation_id):
+        request = payment_pb2.GetPaymentStatusRequest(reservation_id=reservation_id)
+        return PaymentServicer().GetPaymentStatus(request, Mock())
+
+    def test_returns_the_saved_transaction_without_charging(self):
+        started = PaymentServicer().StartPayment(payment_message(), Mock())
+        reservation_id = PaymentRequest.objects.get().reservation_id
+
+        with patch("payments.services.charge") as charge_mock:
+            response = self.status(reservation_id)
+
+        charge_mock.assert_not_called()
+        self.assertEqual(response.transaction_id, started.transaction_id)
+        self.assertEqual(response.status, "succeeded")
+        self.assertEqual(Transaction.objects.count(), 1)
+
+    def test_latest_attempt_is_returned_when_none_succeeded(self):
+        PaymentServicer().StartPayment(payment_message("800.01"), Mock())
+        latest = PaymentServicer().StartPayment(payment_message("800.01"), Mock())
+        reservation_id = PaymentRequest.objects.get().reservation_id
+
+        self.assertEqual(
+            self.status(reservation_id).transaction_id, latest.transaction_id
+        )
+
+    def test_unknown_reservation_is_not_found(self):
+        server, port = create_server("127.0.0.1:0")
+        server.start()
+        try:
+            with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+                stub = payment_pb2_grpc.PaymentServiceStub(channel)
+                with self.assertRaises(grpc.RpcError) as caught:
+                    stub.GetPaymentStatus(
+                        payment_pb2.GetPaymentStatusRequest(reservation_id=999),
+                        timeout=5,
+                    )
+        finally:
+            server.stop(grace=None).wait()
+
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+
 class GrpcNetworkTests(TransactionTestCase):
     def test_call_through_a_real_server(self):
         server, port = create_server("127.0.0.1:0")
