@@ -39,6 +39,11 @@ class PaymentServiceStub:
                 request_serializer=rpc_dot_payment__pb2.StartPaymentRequest.SerializeToString,
                 response_deserializer=rpc_dot_payment__pb2.StartPaymentResponse.FromString,
                 _registered_method=True)
+        self.GetPaymentStatus = channel.unary_unary(
+                '/PaymentService/GetPaymentStatus',
+                request_serializer=rpc_dot_payment__pb2.GetPaymentStatusRequest.SerializeToString,
+                response_deserializer=rpc_dot_payment__pb2.GetPaymentStatusResponse.FromString,
+                _registered_method=True)
 
 
 class PaymentServiceServicer:
@@ -50,6 +55,13 @@ class PaymentServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetPaymentStatus(self, request, context):
+        """Read only: never charges. NOT_FOUND if this reservation has no payment.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_PaymentServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -57,6 +69,11 @@ def add_PaymentServiceServicer_to_server(servicer, server):
                     servicer.StartPayment,
                     request_deserializer=rpc_dot_payment__pb2.StartPaymentRequest.FromString,
                     response_serializer=rpc_dot_payment__pb2.StartPaymentResponse.SerializeToString,
+            ),
+            'GetPaymentStatus': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetPaymentStatus,
+                    request_deserializer=rpc_dot_payment__pb2.GetPaymentStatusRequest.FromString,
+                    response_serializer=rpc_dot_payment__pb2.GetPaymentStatusResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -86,6 +103,33 @@ class PaymentService:
             '/PaymentService/StartPayment',
             rpc_dot_payment__pb2.StartPaymentRequest.SerializeToString,
             rpc_dot_payment__pb2.StartPaymentResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetPaymentStatus(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/PaymentService/GetPaymentStatus',
+            rpc_dot_payment__pb2.GetPaymentStatusRequest.SerializeToString,
+            rpc_dot_payment__pb2.GetPaymentStatusResponse.FromString,
             options,
             channel_credentials,
             insecure,

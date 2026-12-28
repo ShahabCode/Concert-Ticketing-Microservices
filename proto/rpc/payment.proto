@@ -2,6 +2,8 @@ syntax = "proto3";
 
 service PaymentService {
   rpc StartPayment (StartPaymentRequest) returns (StartPaymentResponse);
+  // Read only: never charges. NOT_FOUND if this reservation has no payment.
+  rpc GetPaymentStatus (GetPaymentStatusRequest) returns (GetPaymentStatusResponse);
 }
 
 message StartPaymentRequest {
@@ -11,6 +13,16 @@ message StartPaymentRequest {
 }
 
 message StartPaymentResponse {
+  int64 payment_request_id = 1;
+  string transaction_id = 2;
+  string status = 3;
+}
+
+message GetPaymentStatusRequest {
+  int64 reservation_id = 1;
+}
+
+message GetPaymentStatusResponse {
   int64 payment_request_id = 1;
   string transaction_id = 2;
   string status = 3;

@@ -37,6 +37,18 @@ def save_result(payment_transaction, result):
     return payment_request, payment_transaction
 
 
+def get_payment_status(reservation_id):
+    """Return the transaction that describes the payment, or None. Never charges."""
+    transactions = Transaction.objects.filter(
+        payment_request__reservation_id=reservation_id
+    )
+    # A successful charge wins; otherwise the latest attempt.
+    return (
+        transactions.filter(status=Transaction.Status.SUCCEEDED).first()
+        or transactions.order_by("-id").first()
+    )
+
+
 def process_payment(reservation_id, user_id, amount):
     payment_request, payment_transaction, created = start_payment(
         reservation_id=reservation_id,
