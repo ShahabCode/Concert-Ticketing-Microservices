@@ -5,8 +5,10 @@ from .models import ConcertSeat, Reservation, Ticket
 
 @admin.register(Reservation)
 class ReservationAdmin(admin.ModelAdmin):
-    list_display = ("id", "user", "concert", "status", "expires_at")
-    list_filter = ("status",)
+    list_display = (
+        "id", "user", "concert", "status", "expires_at", "refund_required_at"
+    )
+    list_filter = ("status", ("refund_required_at", admin.EmptyFieldListFilter))
     list_select_related = ("user", "concert")
 
 

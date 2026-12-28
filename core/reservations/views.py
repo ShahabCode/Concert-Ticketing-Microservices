@@ -9,12 +9,17 @@ from accounts.permissions import IsOrganizer
 from concerts.models import Concert
 from concerts.permissions import IsConcertOwner
 from reservations.models import ConcertSeat, Reservation
-from reservations.payment_client import PaymentUnavailable, request_payment
+from reservations.payment_client import (
+    PaymentUnavailable,
+    get_payment_status,
+    request_payment,
+)
 from reservations.serializers import (
     ConcertSeatSerializer,
     GenerateConcertSeatsSerializer, ReserveSeatsSerializer,
 )
 from reservations.services import (
+    finalize_payment,
     generate_concert_seats,
     prepare_payment,
     reserve_seats,
@@ -96,24 +101,37 @@ class ReservationPayView(APIView):
         # Another user's reservation is a 404, so its existence is not revealed.
         reservation = get_object_or_404(Reservation, pk=pk, user=request.user)
 
+        # No transaction is open around the network calls, so no row stays locked.
         try:
-            amount = prepare_payment(reservation)
+            payment = None
+            if reservation.payment_started_at is not None:
+                # An earlier attempt may have charged the user: ask first.
+                payment = get_payment_status(reservation.id)
+
+            if payment is None or payment.status == "failed":
+                amount = prepare_payment(reservation)
+                payment = request_payment(reservation.id, request.user.id, amount)
         except ValidationError as error:
             raise serializers.ValidationError(error.messages)
-
-        # Outside the transaction: no row stays locked during the network call.
-        try:
-            payment = request_payment(reservation.id, request.user.id, amount)
         except PaymentUnavailable:
             return Response(
                 {"detail": "Payment service did not answer. Please try again."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
+        response_status = status.HTTP_200_OK
+        if payment.status == "succeeded":
+            reservation = finalize_payment(reservation.id)
+            if reservation.status != Reservation.Status.PAID:
+                response_status = status.HTTP_409_CONFLICT
+
         return Response(
             {
                 "payment_request_id": payment.payment_request_id,
                 "transaction_id": payment.transaction_id,
                 "status": payment.status,
-            }
+                "reservation_status": reservation.status,
+                "refund_required": reservation.refund_required_at is not None,
+            },
+            status=response_status,
         )

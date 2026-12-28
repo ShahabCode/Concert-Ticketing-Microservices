@@ -1,3 +1,4 @@
+import logging
 from datetime import timedelta
 
 from django.core.exceptions import ValidationError
@@ -6,7 +7,9 @@ from django.db.models import Sum
 from django.utils import timezone
 
 from concerts.models import Concert, Seat
-from reservations.models import ConcertSeat, Reservation
+from reservations.models import ConcertSeat, Reservation, Ticket
+
+logger = logging.getLogger(__name__)
 
 PAYMENT_GRACE_PERIOD = timedelta(minutes=5)
 
@@ -148,3 +151,51 @@ def prepare_payment(reservation):
 
     # The database adds up the prices; the client never sends the amount.
     return reservation.concert_seats.aggregate(total=Sum("price"))["total"]
+
+
+@transaction.atomic
+def finalize_payment(reservation_id):
+    """Apply a successful payment. Safe to call any number of times.
+
+    Returns the reservation: PAID means the tickets exist; any other status means
+    the seats are gone and a refund has been recorded.
+    """
+    # Lock order: Reservation first, then ConcertSeat, the same order as
+    # release_expired_reservations. So the two can never run into each other.
+    reservation = Reservation.objects.select_for_update().get(pk=reservation_id)
+
+    if reservation.status == Reservation.Status.PAID:
+        return reservation
+
+    if reservation.status != Reservation.Status.PENDING:
+        # No exception here: a rollback would also erase this record.
+        if reservation.refund_required_at is None:
+            reservation.refund_required_at = timezone.now()
+            reservation.save(update_fields=["refund_required_at"])
+            logger.warning("Refund required for reservation %s", reservation.pk)
+        return reservation
+
+    # expires_at is deliberately not checked: while the reservation is still
+    # pending, its seats have not been given to anyone else.
+    seats = list(
+        ConcertSeat.objects
+        .select_for_update()
+        .filter(reservation=reservation)
+        .order_by("id")
+    )
+    if not seats:
+        raise RuntimeError(f"Pending reservation {reservation.pk} has no seats.")
+
+    Ticket.objects.bulk_create(
+        [
+            Ticket(concert_seat=seat, reservation=reservation, price=seat.price)
+            for seat in seats
+        ]
+    )
+    ConcertSeat.objects.filter(pk__in=[seat.pk for seat in seats]).update(
+        status=ConcertSeat.Status.SOLD
+    )
+    reservation.status = Reservation.Status.PAID
+    reservation.save(update_fields=["status"])
+
+    return reservation

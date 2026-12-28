@@ -1,3 +1,4 @@
+import time
 from datetime import timedelta
 from concurrent import futures
 from decimal import Decimal
@@ -16,9 +17,18 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from concerts.models import Concert, Salon, Seat
-from reservations.models import ConcertSeat, Reservation
-from reservations.payment_client import PaymentUnavailable, request_payment
-from reservations.services import prepare_payment, reserve_seats
+from reservations.models import ConcertSeat, Reservation, Ticket
+from reservations.payment_client import (
+    PaymentUnavailable,
+    get_payment_status,
+    request_payment,
+)
+from reservations.services import (
+    finalize_payment,
+    prepare_payment,
+    release_expired_reservations,
+    reserve_seats,
+)
 from rpc import payment_pb2, payment_pb2_grpc
 
 User = get_user_model()
@@ -882,3 +892,302 @@ class PaymentClientTests(SimpleTestCase):
         self.assertEqual(response.status, "succeeded")
         self.assertEqual(received[0].amount, "800.00")
 
+    def test_payment_status_over_grpc(self):
+        class FakePayment(payment_pb2_grpc.PaymentServiceServicer):
+            def GetPaymentStatus(self, request, context):
+                if request.reservation_id == 404:
+                    context.abort(grpc.StatusCode.NOT_FOUND, "none")
+                if request.reservation_id == 500:
+                    context.abort(grpc.StatusCode.INTERNAL, "boom")
+                return payment_pb2.GetPaymentStatusResponse(status="succeeded")
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=1))
+        payment_pb2_grpc.add_PaymentServiceServicer_to_server(FakePayment(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            with override_settings(PAYMENT_GRPC_ADDRESS=f"127.0.0.1:{port}"):
+                self.assertEqual(get_payment_status(1).status, "succeeded")
+                self.assertIsNone(get_payment_status(404))
+                with self.assertRaises(PaymentUnavailable):
+                    get_payment_status(500)
+        finally:
+            server.stop(grace=None).wait()
+
+
+def release_and_expire(test):
+    """Let the hold run out and let the release service free the seats."""
+    test.set_expiry(minutes=-1)
+    release_expired_reservations(test.reservation.concert)
+
+
+class FinalizePaymentTests(PaymentSetupMixin, TestCase):
+    def assert_sold(self):
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.status, Reservation.Status.PAID)
+        self.assertEqual(
+            self.reservation.concert_seats.filter(
+                status=ConcertSeat.Status.SOLD
+            ).count(),
+            2,
+        )
+        self.assertEqual(self.reservation.tickets.count(), 2)
+
+    def test_sells_the_seats_and_issues_one_ticket_each(self):
+        finalize_payment(self.reservation.pk)
+
+        self.assert_sold()
+        self.assertEqual(
+            sorted(t.price for t in Ticket.objects.all()),
+            [Decimal("300.00"), Decimal("500.00")],
+        )
+        self.assertEqual(len({t.ticket_code for t in Ticket.objects.all()}), 2)
+
+    def test_second_call_issues_no_new_tickets(self):
+        finalize_payment(self.reservation.pk)
+        codes = set(Ticket.objects.values_list("ticket_code", flat=True))
+
+        finalize_payment(self.reservation.pk)
+
+        self.assertEqual(
+            set(Ticket.objects.values_list("ticket_code", flat=True)), codes
+        )
+
+    def test_late_success_is_accepted_while_still_pending(self):
+        self.set_expiry(minutes=-1)
+
+        finalize_payment(self.reservation.pk)
+
+        self.assert_sold()
+
+    def test_released_reservation_needs_a_refund(self):
+        release_and_expire(self)
+
+        reservation = finalize_payment(self.reservation.pk)
+
+        self.assertEqual(reservation.status, Reservation.Status.EXPIRED)
+        self.assertIsNotNone(reservation.refund_required_at)
+        self.assertFalse(Ticket.objects.exists())
+        self.assertFalse(
+            ConcertSeat.objects.exclude(status=ConcertSeat.Status.AVAILABLE).exists()
+        )
+
+    def test_refund_time_is_recorded_once(self):
+        release_and_expire(self)
+        first = finalize_payment(self.reservation.pk).refund_required_at
+
+        second = finalize_payment(self.reservation.pk).refund_required_at
+
+        self.assertEqual(first, second)
+
+    def test_cancelled_reservation_needs_a_refund(self):
+        # Nothing cancels a reservation yet; this fixes the behaviour in advance.
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            status=Reservation.Status.CANCELLED
+        )
+
+        reservation = finalize_payment(self.reservation.pk)
+
+        self.assertIsNotNone(reservation.refund_required_at)
+        self.assertFalse(Ticket.objects.exists())
+
+    def test_failure_in_the_last_step_rolls_everything_back(self):
+        with patch.object(Reservation, "save", side_effect=RuntimeError("db down")):
+            with self.assertRaises(RuntimeError):
+                finalize_payment(self.reservation.pk)
+
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.status, Reservation.Status.PENDING)
+        self.assertFalse(Ticket.objects.exists())
+        self.assertEqual(
+            self.reservation.concert_seats.filter(
+                status=ConcertSeat.Status.HELD
+            ).count(),
+            2,
+        )
+
+
+def answer(payment_status):
+    return payment_pb2.GetPaymentStatusResponse(
+        payment_request_id=1, transaction_id="abc", status=payment_status
+    )
+
+
+@patch("reservations.views.request_payment", return_value=answer("succeeded"))
+@patch("reservations.views.get_payment_status", return_value=answer("succeeded"))
+class PayAndFinalizeApiTests(PaymentSetupMixin, APITestCase):
+    def pay(self):
+        self.client.force_authenticate(self.user)
+        return self.client.post(
+            reverse("reservation-pay", args=[self.reservation.pk])
+        )
+
+    def test_successful_payment_issues_tickets(self, query, charge):
+        response = self.pay()
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["reservation_status"], "paid")
+        self.assertFalse(response.data["refund_required"])
+        self.assertEqual(Ticket.objects.count(), 2)
+        query.assert_not_called()  # first attempt: nothing to ask about
+
+    def test_repeating_the_request_does_not_charge_or_issue_again(
+        self, query, charge
+    ):
+        self.pay()
+
+        response = self.pay()
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["reservation_status"], "paid")
+        self.assertEqual(charge.call_count, 1)
+        self.assertEqual(Ticket.objects.count(), 2)
+
+    def test_unsuccessful_payment_is_not_finalized(self, query, charge):
+        for payment_status in ("failed", "pending"):
+            with self.subTest(payment_status):
+                charge.return_value = query.return_value = answer(payment_status)
+
+                response = self.pay()
+
+                self.assertEqual(response.data["reservation_status"], "pending")
+                self.assertFalse(Ticket.objects.exists())
+
+    def test_failed_payment_can_be_retried(self, query, charge):
+        charge.return_value = answer("failed")
+        self.pay()
+        query.return_value = answer("failed")
+        charge.return_value = answer("succeeded")
+
+        response = self.pay()
+
+        self.assertEqual(response.data["reservation_status"], "paid")
+        self.assertEqual(charge.call_count, 2)
+
+    def test_recovers_after_finalizing_failed_and_hold_ran_out(
+        self, query, charge
+    ):
+        with patch(
+            "reservations.views.finalize_payment", side_effect=RuntimeError
+        ), self.assertRaises(RuntimeError):
+            self.pay()
+        self.set_expiry(minutes=-1)
+
+        response = self.pay()
+
+        self.assertEqual(response.data["reservation_status"], "paid")
+        self.assertEqual(charge.call_count, 1)
+
+    def test_released_reservation_gets_409_and_refund(self, query, charge):
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            payment_started_at=timezone.now()
+        )
+        release_and_expire(self)
+
+        response = self.pay()
+
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertTrue(response.data["refund_required"])
+        charge.assert_not_called()
+
+    def test_expired_hold_is_never_charged_again(self, query, charge):
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            payment_started_at=timezone.now()
+        )
+        self.set_expiry(minutes=-1)
+        for found in (None, answer("failed")):
+            with self.subTest(found=found):
+                query.return_value = found
+
+                response = self.pay()
+
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                charge.assert_not_called()
+
+    def test_payment_that_never_arrived_is_started(self, query, charge):
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            payment_started_at=timezone.now()
+        )
+        query.return_value = None
+
+        response = self.pay()
+
+        self.assertEqual(response.data["reservation_status"], "paid")
+        charge.assert_called_once()
+
+    def test_no_answer_to_the_status_question_returns_503(self, query, charge):
+        Reservation.objects.filter(pk=self.reservation.pk).update(
+            payment_started_at=timezone.now()
+        )
+        query.side_effect = PaymentUnavailable
+
+        response = self.pay()
+
+        self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        charge.assert_not_called()
+
+
+class FinalizeConcurrencyTests(PaymentSetupMixin, TransactionTestCase):
+    """Two real database transactions competing for the same reservation."""
+
+    def run_while_holding_the_lock(self, first, second):
+        """Run `first`, then start `second` before `first` has committed."""
+        errors = []
+
+        def in_thread():
+            try:
+                second()
+            except Exception as error:
+                errors.append(error)
+            finally:
+                connection.close()
+
+        thread = Thread(target=in_thread)
+        with transaction.atomic():
+            first()
+            thread.start()
+            self.wait_until_blocked()
+        thread.join(timeout=30)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.reservation.refresh_from_db()
+
+    def wait_until_blocked(self):
+        for _ in range(500):
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                if cursor.fetchone()[0]:
+                    return
+            time.sleep(0.01)
+        self.fail("The second transaction never waited for the lock.")
+
+    def finalize(self):
+        finalize_payment(self.reservation.pk)
+
+    def release(self):
+        release_expired_reservations(self.reservation.concert)
+
+    def test_two_success_results_issue_one_set_of_tickets(self):
+        self.run_while_holding_the_lock(self.finalize, self.finalize)
+
+        self.assertEqual(Ticket.objects.count(), 2)
+
+    def test_release_waits_and_leaves_a_finalized_sale_alone(self):
+        self.set_expiry(minutes=-1)
+
+        self.run_while_holding_the_lock(self.finalize, self.release)
+
+        self.assertEqual(self.reservation.status, Reservation.Status.PAID)
+        self.assertEqual(
+            ConcertSeat.objects.filter(status=ConcertSeat.Status.SOLD).count(), 2
+        )
+
+    def test_finalize_waits_and_sees_that_release_won(self):
+        self.set_expiry(minutes=-1)
+
+        self.run_while_holding_the_lock(self.release, self.finalize)
+
+        self.assertEqual(self.reservation.status, Reservation.Status.EXPIRED)
+        self.assertIsNotNone(self.reservation.refund_required_at)
+        self.assertFalse(Ticket.objects.exists())
