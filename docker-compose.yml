@@ -47,7 +47,7 @@ services:
     build: ./payment
     command: sh -c "python manage.py migrate && python manage.py runserver 0.0.0.0:8000"
     # Only Payment's own variables: it must not see Core's credentials.
-    environment:
+    environment: &payment-env
       PAYMENT_SECRET_KEY: ${PAYMENT_SECRET_KEY}
       DJANGO_DEBUG: ${DJANGO_DEBUG}
       PAYMENT_DB_NAME: ${PAYMENT_DB_NAME}
@@ -62,6 +62,19 @@ services:
     depends_on:
       payment-db:
         condition: service_healthy
+
+  payment-grpc:
+    build: ./payment
+    command: python manage.py rungrpc
+    environment: *payment-env
+    volumes:
+      - ./payment:/app
+    depends_on:
+      payment-db:
+        condition: service_healthy
+      payment:
+        # Started first because it applies the migrations.
+        condition: service_started
 
 volumes:
   core_db_data:

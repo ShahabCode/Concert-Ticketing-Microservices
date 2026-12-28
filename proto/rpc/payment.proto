@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+service PaymentService {
+  rpc StartPayment (StartPaymentRequest) returns (StartPaymentResponse);
+}
+
+message StartPaymentRequest {
+  int64 reservation_id = 1;
+  int64 user_id = 2;
+  string amount = 3;
+}
+
+message StartPaymentResponse {
+  int64 payment_request_id = 1;
+  string transaction_id = 2;
+  string status = 3;
+}
