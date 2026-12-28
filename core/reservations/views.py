@@ -8,12 +8,17 @@ from rest_framework.views import APIView
 from accounts.permissions import IsOrganizer
 from concerts.models import Concert
 from concerts.permissions import IsConcertOwner
-from reservations.models import ConcertSeat
+from reservations.models import ConcertSeat, Reservation
+from reservations.payment_client import PaymentUnavailable, request_payment
 from reservations.serializers import (
     ConcertSeatSerializer,
     GenerateConcertSeatsSerializer, ReserveSeatsSerializer,
 )
-from reservations.services import generate_concert_seats, reserve_seats
+from reservations.services import (
+    generate_concert_seats,
+    prepare_payment,
+    reserve_seats,
+)
 
 
 class ConcertSeatsView(APIView):
@@ -81,4 +86,34 @@ class ReservationCreateView(APIView):
                 "unavailable_seat_ids": unavailable_ids,
             },
             status=status.HTTP_201_CREATED,
+        )
+
+
+class ReservationPayView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        # Another user's reservation is a 404, so its existence is not revealed.
+        reservation = get_object_or_404(Reservation, pk=pk, user=request.user)
+
+        try:
+            amount = prepare_payment(reservation)
+        except ValidationError as error:
+            raise serializers.ValidationError(error.messages)
+
+        # Outside the transaction: no row stays locked during the network call.
+        try:
+            payment = request_payment(reservation.id, request.user.id, amount)
+        except PaymentUnavailable:
+            return Response(
+                {"detail": "Payment service did not answer. Please try again."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "payment_request_id": payment.payment_request_id,
+                "transaction_id": payment.transaction_id,
+                "status": payment.status,
+            }
         )

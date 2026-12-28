@@ -2,10 +2,13 @@ from datetime import timedelta
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 
 from concerts.models import Concert, Seat
 from reservations.models import ConcertSeat, Reservation
+
+PAYMENT_GRACE_PERIOD = timedelta(minutes=5)
 
 
 @transaction.atomic
@@ -123,3 +126,25 @@ def reserve_seats(user, concert, seat_ids):
     )
 
     return reservation, unavailable_ids
+
+
+@transaction.atomic
+def prepare_payment(reservation):
+    """Check the reservation, extend its hold once and return the amount to pay."""
+    # Lock the row and re-read it: the object passed in may already be stale.
+    reservation = Reservation.objects.select_for_update().get(pk=reservation.pk)
+    now = timezone.now()
+
+    if reservation.status != Reservation.Status.PENDING or reservation.expires_at <= now:
+        raise ValidationError("This reservation cannot be paid.")
+
+    # Extend the hold only once, and never shorten it.
+    if reservation.payment_started_at is None:
+        reservation.payment_started_at = now
+        reservation.expires_at = max(
+            reservation.expires_at, now + PAYMENT_GRACE_PERIOD
+        )
+        reservation.save(update_fields=["payment_started_at", "expires_at"])
+
+    # The database adds up the prices; the client never sends the amount.
+    return reservation.concert_seats.aggregate(total=Sum("price"))["total"]

@@ -21,6 +21,7 @@ services:
       # Inside the Compose network the database is reached by its service name.
       CORE_DB_HOST: core-db
       CORE_DB_PORT: "5432"
+      PAYMENT_GRPC_ADDRESS: payment-grpc:50051
     ports:
       - "8001:8000"
     volumes:
