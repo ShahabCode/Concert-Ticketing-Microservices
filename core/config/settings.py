@@ -161,3 +161,6 @@ SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=15),
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
 }
+
+# gRPC address of the Payment service
+PAYMENT_GRPC_ADDRESS = os.getenv("PAYMENT_GRPC_ADDRESS", "localhost:50051")

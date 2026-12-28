@@ -1,11 +1,15 @@
 from datetime import timedelta
+from concurrent import futures
 from decimal import Decimal
 from threading import Barrier, Thread
+from unittest.mock import patch
+
+import grpc
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
-from django.test import TestCase, TransactionTestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
@@ -13,7 +17,9 @@ from rest_framework.test import APITestCase
 
 from concerts.models import Concert, Salon, Seat
 from reservations.models import ConcertSeat, Reservation
-from reservations.services import reserve_seats
+from reservations.payment_client import PaymentUnavailable, request_payment
+from reservations.services import prepare_payment, reserve_seats
+from rpc import payment_pb2, payment_pb2_grpc
 
 User = get_user_model()
 
@@ -734,3 +740,145 @@ class ReservationConcurrencyTests(TransactionTestCase):
             sorted(results), ["rejected"] * (self.USERS - 1) + ["reserved"]
         )
         self.assertEqual(Reservation.objects.count(), 1)
+
+
+class PaymentSetupMixin:
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="payer", email="payer@example.com", password="SecurePass123!"
+        )
+        salon = Salon.objects.create(name="Vahdat", city="Tehran", address="2 Main St")
+        starts_at = timezone.now() + timedelta(days=30)
+        concert = Concert.objects.create(
+            title="Jazz Night",
+            starts_at=starts_at,
+            ends_at=starts_at + timedelta(hours=2),
+            salon=salon,
+            organizer=self.user,
+        )
+        seats = [
+            ConcertSeat.objects.create(
+                concert=concert,
+                seat=Seat.objects.create(
+                    salon=salon, section="vip", row="A", number=number
+                ),
+                price=Decimal(price),
+            )
+            for number, price in ((1, "300.00"), (2, "500.00"))
+        ]
+        self.reservation, _ = reserve_seats(
+            self.user, concert, [seat.pk for seat in seats]
+        )
+
+    def set_expiry(self, minutes):
+        self.reservation.expires_at = timezone.now() + timedelta(minutes=minutes)
+        self.reservation.save(update_fields=["expires_at"])
+
+
+class PreparePaymentTests(PaymentSetupMixin, TestCase):
+    def test_returns_total_price_of_the_seats(self):
+        self.assertEqual(prepare_payment(self.reservation), Decimal("800.00"))
+
+    def test_extends_a_hold_that_is_about_to_expire(self):
+        self.set_expiry(minutes=1)
+
+        prepare_payment(self.reservation)
+
+        self.reservation.refresh_from_db()
+        self.assertIsNotNone(self.reservation.payment_started_at)
+        self.assertGreater(
+            self.reservation.expires_at, timezone.now() + timedelta(minutes=4)
+        )
+
+    def test_never_shortens_the_hold(self):
+        before = self.reservation.expires_at
+
+        prepare_payment(self.reservation)
+
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.expires_at, before)
+
+    def test_hold_is_extended_only_once(self):
+        self.set_expiry(minutes=1)
+        prepare_payment(self.reservation)
+        self.set_expiry(minutes=1)
+        before = self.reservation.expires_at
+
+        prepare_payment(self.reservation)
+
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.expires_at, before)
+
+    def test_expired_reservation_is_rejected(self):
+        self.set_expiry(minutes=-1)
+
+        with self.assertRaises(ValidationError):
+            prepare_payment(self.reservation)
+
+    def test_non_pending_reservation_is_rejected(self):
+        self.reservation.status = Reservation.Status.PAID
+        self.reservation.save(update_fields=["status"])
+
+        with self.assertRaises(ValidationError):
+            prepare_payment(self.reservation)
+
+
+class ReservationPayApiTests(PaymentSetupMixin, APITestCase):
+    def pay(self):
+        url = reverse("reservation-pay", args=[self.reservation.pk])
+        return self.client.post(url)
+
+    @patch("reservations.views.request_payment")
+    def test_owner_can_pay(self, request_payment_mock):
+        request_payment_mock.return_value = payment_pb2.StartPaymentResponse(
+            payment_request_id=1, transaction_id="abc", status="succeeded"
+        )
+        self.client.force_authenticate(self.user)
+
+        response = self.pay()
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["status"], "succeeded")
+        request_payment_mock.assert_called_once_with(
+            self.reservation.pk, self.user.pk, Decimal("800.00")
+        )
+
+    def test_other_user_gets_404(self):
+        other = User.objects.create_user(
+            username="stranger", email="s@example.com", password="SecurePass123!"
+        )
+        self.client.force_authenticate(other)
+
+        self.assertEqual(self.pay().status_code, status.HTTP_404_NOT_FOUND)
+
+    @patch("reservations.views.request_payment", side_effect=PaymentUnavailable)
+    def test_payment_service_down_returns_503(self, _):
+        self.client.force_authenticate(self.user)
+
+        self.assertEqual(
+            self.pay().status_code, status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+
+
+class PaymentClientTests(SimpleTestCase):
+    def test_sends_the_request_over_grpc(self):
+        received = []
+
+        class FakePayment(payment_pb2_grpc.PaymentServiceServicer):
+            def StartPayment(self, request, context):
+                received.append(request)
+                return payment_pb2.StartPaymentResponse(status="succeeded")
+
+        server = grpc.server(futures.ThreadPoolExecutor(max_workers=1))
+        payment_pb2_grpc.add_PaymentServiceServicer_to_server(FakePayment(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            with override_settings(PAYMENT_GRPC_ADDRESS=f"127.0.0.1:{port}"):
+                response = request_payment(5, 7, Decimal("800.00"))
+        finally:
+            server.stop(grace=None).wait()
+
+        self.assertEqual(response.status, "succeeded")
+        self.assertEqual(received[0].amount, "800.00")
+
