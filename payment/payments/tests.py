@@ -1,9 +1,13 @@
+import threading
 from decimal import Decimal
+from unittest.mock import patch
 
-from django.db import IntegrityError
-from django.test import TestCase
+from django.db import IntegrityError, connection
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
 
+from payments.bank import charge
 from payments.models import PaymentRequest, Transaction
+from payments.services import process_payment, start_payment
 
 
 class PaymentModelTests(TestCase):
@@ -28,3 +32,148 @@ class PaymentModelTests(TestCase):
     def test_amount_must_be_positive(self):
         with self.assertRaises(IntegrityError):
             self.create_request(amount="0.00")
+
+
+def start(reservation_id=42):
+    return start_payment(
+        reservation_id=reservation_id, user_id=7, amount=Decimal("800.00")
+    )
+
+
+class StartPaymentTests(TestCase):
+    def test_first_call_creates_pending_records(self):
+        payment_request, transaction, created = start()
+
+        self.assertTrue(created)
+
+        self.assertEqual(payment_request.reservation_id, 42)
+        self.assertEqual(payment_request.user_id, 7)
+        self.assertEqual(payment_request.amount, Decimal("800.00"))
+        self.assertEqual(transaction.payment_request, payment_request)
+        self.assertEqual(transaction.status, Transaction.Status.PENDING)
+
+    def test_repeated_call_returns_pending_transaction(self):
+        _, first, _ = start()
+        _, second, created = start()
+
+        self.assertFalse(created)
+        self.assertEqual(second.pk, first.pk)
+        self.assertEqual(PaymentRequest.objects.count(), 1)
+        self.assertEqual(Transaction.objects.count(), 1)
+
+    def test_succeeded_payment_is_not_charged_again(self):
+        _, first, _ = start()
+        first.status = Transaction.Status.SUCCEEDED
+        first.save()
+
+        _, second, _ = start()
+
+        self.assertEqual(second.pk, first.pk)
+        self.assertEqual(Transaction.objects.count(), 1)
+
+    def test_retry_after_failure_creates_new_transaction(self):
+        payment_request, first, _ = start()
+        first.status = Transaction.Status.FAILED
+        first.save()
+        payment_request.status = PaymentRequest.Status.FAILED
+        payment_request.save()
+
+        payment_request, second, _ = start()
+
+        self.assertNotEqual(second.pk, first.pk)
+        self.assertEqual(second.status, Transaction.Status.PENDING)
+        self.assertEqual(payment_request.status, PaymentRequest.Status.PENDING)
+        self.assertEqual(PaymentRequest.objects.count(), 1)
+
+
+class StartPaymentConcurrencyTests(TransactionTestCase):
+    def run_together(self, reservation_id, workers=5):
+        barrier = threading.Barrier(workers)
+        errors = []
+
+        def work():
+            try:
+                barrier.wait()
+                start(reservation_id)
+            except Exception as error:
+                errors.append(error)
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=work) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            Transaction.objects.filter(
+                payment_request__reservation_id=reservation_id,
+                status=Transaction.Status.PENDING,
+            ).count(),
+            1,
+        )
+
+    def test_simultaneous_first_calls(self):
+        for reservation_id in range(1, 11):
+            self.run_together(reservation_id)
+
+    def test_simultaneous_retries_after_failure(self):
+        for reservation_id in range(1, 11):
+            payment_request = PaymentRequest.objects.create(
+                reservation_id=reservation_id, user_id=7, amount=Decimal("800.00")
+            )
+            Transaction.objects.create(
+                payment_request=payment_request, status=Transaction.Status.FAILED
+            )
+            self.run_together(reservation_id)
+
+
+class MockBankTests(SimpleTestCase):
+    def test_normal_amount_succeeds(self):
+        self.assertEqual(charge(Decimal("800.00")), Transaction.Status.SUCCEEDED)
+
+    def test_amount_ending_in_01_fails(self):
+        self.assertEqual(charge(Decimal("800.01")), Transaction.Status.FAILED)
+
+    def test_amount_ending_in_02_stays_pending(self):
+        self.assertEqual(charge(Decimal("800.02")), Transaction.Status.PENDING)
+
+
+class ProcessPaymentTests(TestCase):
+    def process(self, amount="800.00"):
+        return process_payment(
+            reservation_id=42, user_id=7, amount=Decimal(amount)
+        )
+
+    def assert_saved_status(self, amount, expected):
+        payment_request, transaction = self.process(amount)
+        payment_request.refresh_from_db()
+        transaction.refresh_from_db()
+
+        self.assertEqual(transaction.status, expected)
+        self.assertEqual(payment_request.status, expected)
+
+    def test_successful_payment_is_saved(self):
+        self.assert_saved_status("800.00", Transaction.Status.SUCCEEDED)
+
+    def test_declined_payment_is_saved(self):
+        self.assert_saved_status("800.01", Transaction.Status.FAILED)
+
+    def test_unanswered_payment_stays_pending(self):
+        self.assert_saved_status("800.02", Transaction.Status.PENDING)
+
+    def test_bank_is_charged_only_once(self):
+        with patch("payments.services.charge", wraps=charge) as bank:
+            self.process()
+            self.process()
+
+        self.assertEqual(bank.call_count, 1)
+
+    def test_bank_is_not_called_again_while_pending(self):
+        with patch("payments.services.charge", wraps=charge) as bank:
+            self.process("800.02")
+            self.process("800.02")
+
+        self.assertEqual(bank.call_count, 1)
