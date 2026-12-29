@@ -1,12 +1,21 @@
+import json
 import threading
 from decimal import Decimal
 from unittest.mock import Mock, patch
 
 import grpc
+import pika
 
+from django.conf import settings
 from django.db import IntegrityError, connection
-from django.test import SimpleTestCase, TestCase, TransactionTestCase
+from django.test import (
+    SimpleTestCase,
+    TestCase,
+    TransactionTestCase,
+    override_settings,
+)
 
+from payments import events
 from payments.bank import charge
 from payments.grpc_server import create_server
 from payments.grpc_servicer import PaymentServicer
@@ -265,3 +274,74 @@ class GrpcNetworkTests(TransactionTestCase):
             server.stop(grace=None).wait()
 
         self.assertEqual(response.status, "succeeded")
+
+
+class PublishTests(TestCase):
+    """Real RabbitMQ, with its own exchange and queue."""
+
+    EXCHANGE = "test.payment.events.publisher"
+    QUEUE = "test.payment.published"
+
+    def setUp(self):
+        name = patch.object(events, "EXCHANGE", self.EXCHANGE)
+        name.start()
+        self.addCleanup(name.stop)
+        self.connection = pika.BlockingConnection(
+            pika.URLParameters(settings.RABBITMQ_URL)
+        )
+        self.channel = self.connection.channel()
+        self.channel.exchange_declare(
+            self.EXCHANGE, exchange_type="topic", durable=True
+        )
+        self.addCleanup(self.clean_up)
+
+    def clean_up(self):
+        self.channel.queue_delete(self.QUEUE)
+        self.channel.exchange_delete(self.EXCHANGE)
+        self.connection.close()
+
+    def bind_queue(self):
+        self.channel.queue_declare(self.QUEUE, durable=True)
+        self.channel.queue_bind(self.QUEUE, self.EXCHANGE, events.SUCCEEDED_KEY)
+
+    def pay(self, amount="800.00"):
+        return process_payment(reservation_id=15, user_id=1, amount=Decimal(amount))
+
+    def next_message(self):
+        return self.channel.basic_get(self.QUEUE, auto_ack=True)
+
+    def test_success_is_published_once(self):
+        self.bind_queue()
+
+        _, payment_transaction = self.pay()
+        self.pay()  # repeated request
+
+        _, properties, body = self.next_message()
+        data = json.loads(body)
+        self.assertEqual(data["reservation_id"], 15)
+        self.assertEqual(
+            data["transaction_id"], str(payment_transaction.transaction_id)
+        )
+        self.assertEqual(properties.delivery_mode, 2)  # persistent
+        self.assertIsNone(self.next_message()[0])
+
+    def test_unsuccessful_payment_publishes_nothing(self):
+        self.bind_queue()
+
+        self.pay("800.01")
+        self.pay("800.02")
+
+        self.assertIsNone(self.next_message()[0])
+
+    def test_message_that_reaches_no_queue_is_reported(self):
+        with self.assertLogs(events.logger, "ERROR"):
+            _, payment_transaction = self.pay()
+
+        self.assertEqual(payment_transaction.status, "succeeded")
+
+    @override_settings(RABBITMQ_URL="amqp://guest:guest@127.0.0.1:1/")
+    def test_broker_down_does_not_fail_the_payment(self):
+        with self.assertLogs(events.logger, "ERROR"):
+            _, payment_transaction = self.pay()
+
+        self.assertEqual(payment_transaction.status, "succeeded")
