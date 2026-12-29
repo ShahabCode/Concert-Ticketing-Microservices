@@ -24,6 +24,16 @@ jobs:
           --health-timeout 5s
           --health-retries 10
 
+      rabbitmq:
+        image: rabbitmq:4
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
+
     env:
       DJANGO_SECRET_KEY: ci-only-dummy-secret-key-not-used-in-production
       CORE_DB_NAME: core_db
@@ -31,6 +41,7 @@ jobs:
       CORE_DB_PASSWORD: ci-password
       CORE_DB_HOST: localhost
       CORE_DB_PORT: "5432"
+      RABBITMQ_URL: amqp://guest:guest@localhost:5672/
 
     defaults:
       run:
@@ -70,6 +81,16 @@ jobs:
           --health-timeout 5s
           --health-retries 10
 
+      rabbitmq:
+        image: rabbitmq:4
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
+
     env:
       PAYMENT_SECRET_KEY: ci-only-dummy-secret-key-not-used-in-production
       PAYMENT_DB_NAME: payment_db
@@ -77,6 +98,7 @@ jobs:
       PAYMENT_DB_PASSWORD: ci-password
       PAYMENT_DB_HOST: localhost
       PAYMENT_DB_PORT: "5432"
+      RABBITMQ_URL: amqp://guest:guest@localhost:5672/
 
     defaults:
       run:

@@ -164,3 +164,6 @@ SIMPLE_JWT = {
 
 # gRPC address of the Payment service
 PAYMENT_GRPC_ADDRESS = os.getenv("PAYMENT_GRPC_ADDRESS", "localhost:50051")
+
+# Message broker shared by the services
+RABBITMQ_URL = os.getenv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")

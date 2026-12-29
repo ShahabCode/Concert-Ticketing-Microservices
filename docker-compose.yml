@@ -1,4 +1,23 @@
 services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    # A fixed hostname keeps the stored queues across container restarts.
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    ports:
+      # Management UI, reachable from this computer only.
+      - "127.0.0.1:15672:15672"
+      - "127.0.0.1:5672:5672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
   core-db:
     image: postgres:17
     environment:
@@ -22,6 +41,7 @@ services:
       CORE_DB_HOST: core-db
       CORE_DB_PORT: "5432"
       PAYMENT_GRPC_ADDRESS: payment-grpc:50051
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/
     ports:
       - "8001:8000"
     volumes:
@@ -29,6 +49,26 @@ services:
     depends_on:
       core-db:
         condition: service_healthy
+
+  core-consumer:
+    build: ./core
+    command: python manage.py consume_payment_events
+    env_file: .env
+    environment:
+      CORE_DB_HOST: core-db
+      CORE_DB_PORT: "5432"
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/
+    volumes:
+      - ./core:/app
+    restart: unless-stopped
+    depends_on:
+      core-db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      core:
+        # Started first because it applies the migrations.
+        condition: service_started
 
   payment-db:
     image: postgres:17
@@ -56,6 +96,7 @@ services:
       PAYMENT_DB_PASSWORD: ${PAYMENT_DB_PASSWORD}
       PAYMENT_DB_HOST: payment-db
       PAYMENT_DB_PORT: "5432"
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/
     ports:
       - "8002:8000"
     volumes:
@@ -76,7 +117,10 @@ services:
       payment:
         # Started first because it applies the migrations.
         condition: service_started
+      rabbitmq:
+        condition: service_healthy
 
 volumes:
   core_db_data:
   payment_db_data:
+  rabbitmq_data:
