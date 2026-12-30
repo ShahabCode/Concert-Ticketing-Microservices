@@ -4,3 +4,4 @@ python-dotenv==1.2.4
 grpcio==1.86.1
 protobuf==7.37.1
 pika==1.5.2
+celery==5.7.0

@@ -1,5 +1,3 @@
-import logging
-
 from django.test.runner import DiscoverRunner
 
 from payments import events
@@ -15,6 +13,3 @@ class IsolatedEventsRunner(DiscoverRunner):
     def setup_test_environment(self, **kwargs):
         super().setup_test_environment(**kwargs)
         events.EXCHANGE = "test.payment.events.unbound"
-        # Nothing is bound there, so most tests log "could not publish".
-        events.logger.addHandler(logging.NullHandler())
-        events.logger.propagate = False

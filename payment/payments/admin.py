@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from payments.models import PaymentRequest, Transaction
+from payments.models import OutboxEvent, PaymentRequest, Transaction
 
 
 @admin.register(PaymentRequest)
@@ -15,3 +15,9 @@ class TransactionAdmin(admin.ModelAdmin):
     list_display = ["transaction_id", "payment_request", "status", "created_at"]
     list_filter = ["status"]
     list_select_related = ["payment_request"]
+
+
+@admin.register(OutboxEvent)
+class OutboxEventAdmin(admin.ModelAdmin):
+    list_display = ["event_id", "event_type", "created_at", "published_at"]
+    list_filter = ["event_type", ("published_at", admin.EmptyFieldListFilter)]
