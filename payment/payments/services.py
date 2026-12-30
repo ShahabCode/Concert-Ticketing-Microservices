@@ -1,6 +1,7 @@
 from django.db import transaction
 
 from payments.bank import charge
+from payments.events import publish_payment_succeeded
 from payments.models import PaymentRequest, Transaction
 
 
@@ -61,4 +62,10 @@ def process_payment(reservation_id, user_id, amount):
 
     result = charge(payment_request.amount)
 
-    return save_result(payment_transaction, result)
+    payment_request, payment_transaction = save_result(payment_transaction, result)
+
+    # Only after the commit: the event must never describe unsaved data.
+    if payment_transaction.status == Transaction.Status.SUCCEEDED:
+        publish_payment_succeeded(payment_transaction)
+
+    return payment_request, payment_transaction
