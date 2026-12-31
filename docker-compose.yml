@@ -120,6 +120,34 @@ services:
       rabbitmq:
         condition: service_healthy
 
+  # Runs the tasks, including sending the outbox to RabbitMQ.
+  payment-worker:
+    build: ./payment
+    command: celery -A config worker --loglevel=warning --concurrency=1
+    environment: *payment-env
+    volumes:
+      - ./payment:/app
+    restart: unless-stopped
+    depends_on:
+      payment-db:
+        condition: service_healthy
+      payment:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+
+  # Only schedules tasks. Run exactly one, or every task is scheduled twice.
+  payment-beat:
+    build: ./payment
+    command: celery -A config beat --loglevel=warning --schedule=/tmp/celerybeat-schedule
+    environment: *payment-env
+    volumes:
+      - ./payment:/app
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
 volumes:
   core_db_data:
   payment_db_data:

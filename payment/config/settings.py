@@ -126,3 +126,16 @@ STATIC_URL = 'static/'
 # Message broker shared by the services
 RABBITMQ_URL = os.getenv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
 TEST_RUNNER = "config.test_runner.IsolatedEventsRunner"
+
+# Celery: background tasks of the Payment service only
+CELERY_BROKER_URL = RABBITMQ_URL
+CELERY_TASK_DEFAULT_QUEUE = "payment.tasks"
+CELERY_TASK_IGNORE_RESULT = True
+CELERY_BEAT_SCHEDULE = {
+    "publish-outbox": {
+        "task": "payments.tasks.publish_outbox",
+        "schedule": 1.0,  # seconds
+        # Drop stale runs instead of piling them up while no worker is running.
+        "options": {"expires": 5},
+    },
+}

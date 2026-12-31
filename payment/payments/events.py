@@ -1,61 +1,79 @@
-"""Publishes Payment's events to RabbitMQ."""
+"""Sends the events stored in the outbox to RabbitMQ."""
 
 import json
 import logging
-import uuid
 
 import pika
 from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
 from pika.exceptions import AMQPError
+
+from payments.models import OutboxEvent
 
 logger = logging.getLogger(__name__)
 
 EXCHANGE = "payment.events"
 SUCCEEDED_KEY = "payment.succeeded"
+BATCH_SIZE = 100
 
 
-def publish_payment_succeeded(payment_transaction):
-    """Announce a successful payment. Returns False if the broker did not take it.
-
-    Never raises for broker problems: the money is already taken and saved, so
-    the caller must still get its answer.
-    """
-    event_id = str(uuid.uuid4())
-    body = json.dumps(
-        {
-            "event_id": event_id,
-            "reservation_id": payment_transaction.payment_request.reservation_id,
-            "transaction_id": str(payment_transaction.transaction_id),
-        }
-    )
+def _connect():
     parameters = pika.URLParameters(settings.RABBITMQ_URL)
-    # This runs inside a gRPC call, so a broken broker must fail fast.
+    # The rows stay locked while we send, so a broken broker must fail fast.
     parameters.socket_timeout = 1
     parameters.stack_timeout = 2
     parameters.blocked_connection_timeout = 2
+    return pika.BlockingConnection(parameters)
 
+
+def _publish(channel, event):
+    channel.basic_publish(
+        exchange=EXCHANGE,
+        routing_key=event.event_type,
+        body=json.dumps({"event_id": str(event.event_id), **event.payload}),
+        properties=pika.BasicProperties(
+            message_id=str(event.event_id),
+            content_type="application/json",
+            delivery_mode=pika.DeliveryMode.Persistent,
+        ),
+        mandatory=True,
+    )
+
+
+@transaction.atomic
+def publish_pending_events():
+    """Publish unsent events, oldest first. Returns how many were sent.
+
+    An event is marked as sent only after the broker confirmed it. If this
+    process dies in between, the event is sent again: at-least-once.
+    """
+    # skip_locked: a second relay running now takes other rows, or none.
+    events = list(
+        OutboxEvent.objects.select_for_update(skip_locked=True)
+        .filter(published_at__isnull=True)
+        .order_by("id")[:BATCH_SIZE]
+    )
+    if not events:
+        return 0
+
+    sent = 0
+    # Errors are caught inside the transaction, so the rows already marked stay
+    # marked. The others are picked up by the next run.
     try:
-        connection = pika.BlockingConnection(parameters)
+        connection = _connect()
         try:
             channel = connection.channel()
             channel.exchange_declare(EXCHANGE, exchange_type="topic", durable=True)
-            # The broker confirms it stored the message; mandatory makes a
-            # message that reaches no queue an error instead of dropping it.
+            # Publisher confirms; with mandatory, "no queue took it" is an error.
             channel.confirm_delivery()
-            channel.basic_publish(
-                exchange=EXCHANGE,
-                routing_key=SUCCEEDED_KEY,
-                body=body,
-                properties=pika.BasicProperties(
-                    message_id=event_id,
-                    content_type="application/json",
-                    delivery_mode=pika.DeliveryMode.Persistent,
-                ),
-                mandatory=True,
-            )
+            for event in events:
+                _publish(channel, event)
+                event.published_at = timezone.now()
+                event.save(update_fields=["published_at"])
+                sent += 1
         finally:
             connection.close()
-    except (AMQPError, OSError):
-        logger.exception("Could not publish the event: %s", body)
-        return False
-    return True
+    except (AMQPError, OSError) as error:
+        logger.warning("Outbox: sent %s of %s, will retry: %r", sent, len(events), error)
+    return sent

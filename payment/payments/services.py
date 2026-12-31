@@ -1,8 +1,8 @@
 from django.db import transaction
 
 from payments.bank import charge
-from payments.events import publish_payment_succeeded
-from payments.models import PaymentRequest, Transaction
+from payments.events import SUCCEEDED_KEY
+from payments.models import OutboxEvent, PaymentRequest, Transaction
 
 
 @transaction.atomic
@@ -35,6 +35,16 @@ def save_result(payment_transaction, result):
     payment_request.status = result
     payment_request.save(update_fields=["status"])
 
+    # Transactional outbox: the result and its event are committed together.
+    if result == Transaction.Status.SUCCEEDED:
+        OutboxEvent.objects.create(
+            event_type=SUCCEEDED_KEY,
+            payload={
+                "reservation_id": payment_request.reservation_id,
+                "transaction_id": str(payment_transaction.transaction_id),
+            },
+        )
+
     return payment_request, payment_transaction
 
 
@@ -62,10 +72,4 @@ def process_payment(reservation_id, user_id, amount):
 
     result = charge(payment_request.amount)
 
-    payment_request, payment_transaction = save_result(payment_transaction, result)
-
-    # Only after the commit: the event must never describe unsaved data.
-    if payment_transaction.status == Transaction.Status.SUCCEEDED:
-        publish_payment_succeeded(payment_transaction)
-
-    return payment_request, payment_transaction
+    return save_result(payment_transaction, result)

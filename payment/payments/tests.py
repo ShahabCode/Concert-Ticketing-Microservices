@@ -8,6 +8,7 @@ import pika
 
 from django.conf import settings
 from django.db import IntegrityError, connection
+from django.db import transaction as db_transaction
 from django.test import (
     SimpleTestCase,
     TestCase,
@@ -19,8 +20,9 @@ from payments import events
 from payments.bank import charge
 from payments.grpc_server import create_server
 from payments.grpc_servicer import PaymentServicer
-from payments.models import PaymentRequest, Transaction
+from payments.models import OutboxEvent, PaymentRequest, Transaction
 from payments.services import process_payment, start_payment
+from payments.tasks import publish_outbox
 from rpc import payment_pb2, payment_pb2_grpc
 
 
@@ -276,11 +278,46 @@ class GrpcNetworkTests(TransactionTestCase):
         self.assertEqual(response.status, "succeeded")
 
 
-class PublishTests(TestCase):
-    """Real RabbitMQ, with its own exchange and queue."""
+class OutboxWriteTests(TestCase):
+    def pay(self, amount="800.00"):
+        return process_payment(reservation_id=15, user_id=1, amount=Decimal(amount))
 
-    EXCHANGE = "test.payment.events.publisher"
-    QUEUE = "test.payment.published"
+    def test_success_stores_one_unsent_event(self):
+        _, payment_transaction = self.pay()
+        self.pay()  # repeated request
+
+        event = OutboxEvent.objects.get()
+        self.assertEqual(event.event_type, "payment.succeeded")
+        self.assertEqual(
+            event.payload,
+            {
+                "reservation_id": 15,
+                "transaction_id": str(payment_transaction.transaction_id),
+            },
+        )
+        self.assertIsNone(event.published_at)
+
+    def test_unsuccessful_payment_stores_no_event(self):
+        self.pay("800.01")
+        self.pay("800.02")
+
+        self.assertFalse(OutboxEvent.objects.exists())
+
+    def test_result_is_not_saved_without_its_event(self):
+        with patch.object(
+            OutboxEvent.objects, "create", side_effect=RuntimeError
+        ), self.assertRaises(RuntimeError):
+            self.pay()
+
+        self.assertEqual(Transaction.objects.get().status, "pending")
+        self.assertEqual(PaymentRequest.objects.get().status, "pending")
+
+
+class OutboxRelayTests(TransactionTestCase):
+    """Real RabbitMQ and database, with its own exchange and queue."""
+
+    EXCHANGE = "test.payment.events.relay"
+    QUEUE = "test.payment.relayed"
 
     def setUp(self):
         name = patch.object(events, "EXCHANGE", self.EXCHANGE)
@@ -304,44 +341,94 @@ class PublishTests(TestCase):
         self.channel.queue_declare(self.QUEUE, durable=True)
         self.channel.queue_bind(self.QUEUE, self.EXCHANGE, events.SUCCEEDED_KEY)
 
-    def pay(self, amount="800.00"):
-        return process_payment(reservation_id=15, user_id=1, amount=Decimal(amount))
+    def add_event(self, reservation_id=15):
+        return OutboxEvent.objects.create(
+            event_type=events.SUCCEEDED_KEY,
+            payload={"reservation_id": reservation_id},
+        )
 
     def next_message(self):
         return self.channel.basic_get(self.QUEUE, auto_ack=True)
 
-    def test_success_is_published_once(self):
-        self.bind_queue()
+    def assert_unsent(self, count):
+        self.assertEqual(
+            OutboxEvent.objects.filter(published_at__isnull=True).count(), count
+        )
 
-        _, payment_transaction = self.pay()
-        self.pay()  # repeated request
+    def test_sends_events_in_order_and_only_once(self):
+        self.bind_queue()
+        first = self.add_event(1)
+        self.add_event(2)
+
+        self.assertEqual(publish_outbox(), 2)
+        self.assertEqual(publish_outbox(), 0)
 
         _, properties, body = self.next_message()
-        data = json.loads(body)
-        self.assertEqual(data["reservation_id"], 15)
         self.assertEqual(
-            data["transaction_id"], str(payment_transaction.transaction_id)
+            json.loads(body), {"event_id": str(first.event_id), "reservation_id": 1}
         )
         self.assertEqual(properties.delivery_mode, 2)  # persistent
+        self.assertEqual(json.loads(self.next_message()[2])["reservation_id"], 2)
         self.assertIsNone(self.next_message()[0])
+        self.assert_unsent(0)
 
-    def test_unsuccessful_payment_publishes_nothing(self):
+    def test_event_waits_while_the_broker_is_down(self):
+        self.bind_queue()
+        self.add_event()
+
+        with override_settings(
+            RABBITMQ_URL="amqp://guest:guest@127.0.0.1:1/"
+        ), self.assertLogs(events.logger, "WARNING"):
+            self.assertEqual(publish_outbox(), 0)
+        self.assert_unsent(1)
+
+        self.assertEqual(publish_outbox(), 1)  # the broker is back
+
+    def test_event_waits_until_a_queue_exists(self):
+        self.add_event()
+
+        with self.assertLogs(events.logger, "WARNING"):
+            self.assertEqual(publish_outbox(), 0)
         self.bind_queue()
 
-        self.pay("800.01")
-        self.pay("800.02")
+        self.assertEqual(publish_outbox(), 1)
 
-        self.assertIsNone(self.next_message()[0])
+    def test_failure_halfway_keeps_what_was_sent(self):
+        self.bind_queue()
+        self.add_event(1)
+        self.add_event(2)
+        real_publish = events._publish
 
-    def test_message_that_reaches_no_queue_is_reported(self):
-        with self.assertLogs(events.logger, "ERROR"):
-            _, payment_transaction = self.pay()
+        def fail_on_second(channel, event):
+            if event.payload["reservation_id"] == 2:
+                raise OSError("connection lost")
+            real_publish(channel, event)
 
-        self.assertEqual(payment_transaction.status, "succeeded")
+        with patch.object(events, "_publish", fail_on_second), self.assertLogs(
+            events.logger, "WARNING"
+        ):
+            self.assertEqual(publish_outbox(), 1)
 
-    @override_settings(RABBITMQ_URL="amqp://guest:guest@127.0.0.1:1/")
-    def test_broker_down_does_not_fail_the_payment(self):
-        with self.assertLogs(events.logger, "ERROR"):
-            _, payment_transaction = self.pay()
+        self.assert_unsent(1)
 
-        self.assertEqual(payment_transaction.status, "succeeded")
+    def test_rows_locked_by_another_relay_are_skipped(self):
+        self.bind_queue()
+        self.add_event()
+        results = []
+
+        def other_relay():
+            try:
+                results.append(events.publish_pending_events())
+            finally:
+                connection.close()
+
+        with db_transaction.atomic():
+            OutboxEvent.objects.select_for_update().get()
+            thread = threading.Thread(target=other_relay)
+            thread.start()
+            thread.join(timeout=10)
+            finished_without_waiting = not thread.is_alive()
+        thread.join(timeout=10)
+
+        self.assertTrue(finished_without_waiting)
+        self.assertEqual(results, [0])
